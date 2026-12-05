@@ -8,7 +8,7 @@ Starting code: save, run, and revise on your machine. This never signs in.
 
 Read-only. One actor on the Outlook tab. On sign-in, MFA, or "Request Too Long", stop. Turn auto mark-as-read OFF.
 
-Setup: venv + `pip install playwright`. Start Chromium yourself with `--remote-debugging-port=9222` and a dedicated `--user-data-dir` (localhost only; never expose the port). Edit `# CHANGE ME`. Verify with `identify`, `list`, one `read`.
+Setup: venv + `pip install playwright`. Start Chromium yourself with `--remote-debugging-port=9222` and a dedicated `--user-data-dir` (localhost only; never expose the port). Edit `# CHANGE ME`. Verify with `identify` / `list` / `read`.
 
 Workflow: window = last good run to now (2 h overlap). `run_window.py --folder sent|inbox|focus`, then `ledger_core.py ingest` (Sent first), `classify --mode morning --mark-surfaced`, `record-run`. Report P1/P2/P3, focus, morning re-asks, and counts.
 
@@ -18,7 +18,7 @@ Workflow: window = last good run to now (2 h overlap). `run_window.py --folder s
 
 Holds go on `WORK_CALENDAR` (not personal unless asked) with `HOLD_CATEGORY` (default Purple), no attendees. Body starts `Added by <ASSISTANT_NAME>`, then the full source email if any. No create/accept/invite/send-updates without OK.
 
-OOO: draft dates, covering person, and text; set automatic replies only after OK. Stop on sign-in or MFA. Record dates. No OOO script shipped.
+OOO: draft dates, covering person, and text; set automatic replies only after OK. Stop on sign-in or MFA. Record dates. No OOO script.
 
 ## Code
 

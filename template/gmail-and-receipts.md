@@ -1,6 +1,6 @@
 # Personal Gmail triage and travel receipts
 
-**What it does / why it's token-efficient:** rules sort each day's envelopes (sender/subject/snippet), so the model sees a few ambiguous messages and a ~10-line report (~8-11 calls, 2-4k tokens).
+**What it does / why it's token-efficient:** rules sort each day's envelopes (sender/subject/snippet), so the model sees a few ambiguous messages and a 10-line report (8-11 calls).
 
 Test rules read-only first. **Save to** `~/email-ledger/gmail/`. Never calls Gmail: fetch envelopes with `search_emails` (`write_to_file: true`) and run the printed `update_email_labels` calls.
 

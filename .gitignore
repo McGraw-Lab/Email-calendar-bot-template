@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+ledger.json
+*.lock
+*.bak
+.env

@@ -1,0 +1,6 @@
+# Routine: daily personal Gmail scan (7:30 PM)
+**Schedule:** daily 19:30 your time (cron `30 19 * * *`, `# CHANGE ME` zone), or run inside the evening catch-up after the work items. Needs the Gmail connector.
+**What it does / why it's token-efficient:** `gmail_triage.py` sorts the day's envelopes with deterministic rules; the model sees only 0-5 ambiguous messages and writes a ~10-line report.
+
+Prompt:
+Run the *gmail-personal-triage* skill for the personal inbox through the Gmail connector only (no browser). Steps: window from `state.json` (epoch seconds), fetch envelopes to disk, `classify`, decide the ambiguous remainder from header + snippet only, `plan` (sanity check; exit 3 means apply nothing and report), `batches`, execute the label/archive calls, `record`, `ledger-rows` + `ledger_core.py ingest`. Only add labels and archive; never trash, spam, delete, send or draft. Leave bills, KEEP and AMBIGUOUS untouched. The first bulk pass on a new account waits for the owner's OK. Keep sensitive senders redacted. Report a "Personal (Gmail)" section of at most ~10 lines, only items from real people or needing the owner. Target ~8-11 Gmail calls and 2-4k tokens; if more, add rules instead of reading bodies.

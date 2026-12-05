@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "_doc": "Copy to ~/email-ledger/rules.json. Patterns are case-insensitive regexes. A rule matches on sender_domains / sender_patterns / subject_patterns (OR; set require_all:true for AND). keep_new beats ignore/fyi.",
+  "question_subject_patterns": ["\\?", "\\baction required\\b", "\\bdeadline\\b", "\\brsvp\\b"],
+  "skip_categories": [],
+  "keep_new": [
+    {"name": "vendor_quote_reply", "sender_domains": ["vendor.example.com"], "subject_patterns": ["\\bquote\\b"], "require_all": true}
+  ],
+  "ignore": [
+    {"name": "revised_schedule", "subject_patterns": ["\\brevised\\s+schedule\\b"]},
+    {"name": "marketing_senders", "sender_domains": ["promo.example.com", "news.example.org"]}
+  ],
+  "fyi": [
+    {"name": "department_seminars", "sender_patterns": ["seminars@dept\\.example\\.edu"], "subject_patterns": ["\\bseminar\\b", "\\bgrand rounds\\b"]}
+  ],
+  "priority": {
+    "_doc": "First matching rule wins (P1 before P2 before P3). Unmatched NEW/ASKED = default_tier. FYI/IGNORE = P3. clinical:true redacts the subject in reports (use for patient/customer-sensitive mail).",
+    "default_tier": "P2",
+    "tiers": {"P1": "Do today", "P2": "This week", "P3": "Batch/delegate"},
+    "rules": [
+      {"tier": "P1", "name": "sensitive_directed", "clinical": true, "sender_patterns": ["nurse\\.name@example\\.org"], "subject_patterns": ["\\bpatient\\b", "\\blab results?\\b"]},
+      {"tier": "P1", "name": "hard_deadlines", "subject_patterns": ["\\bdue (today|tomorrow)\\b", "\\bsubmission deadline\\b", "\\bballot\\b", "\\bcompliance\\b"]},
+      {"tier": "P1", "name": "leadership_and_vips", "sender_patterns": ["boss\\.name@example\\.edu", "\\bchair\\b"]},
+      {"tier": "P2", "name": "scheduling", "subject_patterns": ["\\bmeeting\\b", "\\binvit(e|ation)\\b", "\\bquote\\b"]},
+      {"tier": "P3", "name": "announcements", "subject_patterns": ["\\bannouncement\\b", "\\bnewsletter\\b", "\\bFYI\\b"]}
+    ]
+  }
+}

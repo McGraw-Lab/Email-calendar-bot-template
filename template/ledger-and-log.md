@@ -1,34 +1,61 @@
-# Email ledger and activity log
+# Email ledger (thread status store + optional Google Sheet mirror)
 
-**What it does / why it's token-efficient:** one metadata record per thread, so each run surfaces only new, reopened, or unanswered items.
+**What it does / why it's token-efficient:** keeps one record per email thread (metadata only) with a status, so each triage run surfaces only threads that are new, reopened or still awaiting an answer instead of re-reading mail; your decisions stick to the thread and nothing is handled twice.
 
-`ledger_core.py` is compacted (locals shortened; strings hoisted below CONFIG). Edit CONFIG first.
+> **Starting code, not a finished product.** Save it on **your own computer**, run it yourself, and revise it. This is a condensed rewrite: it omits fuzzy near-duplicate merging, bulk migrations/backfills and v1 importers.
 
-**Save to** `~/email-ledger/ledger_core.py` and `ledger_mirror_values.py`. One writer; `ledger.json` + `backups/`; never delete the lock file.
+**Save to:** `~/email-ledger/ledger_core.py`, `~/email-ledger/rules.json` (copy of `rules.example.json`), `~/email-ledger/ledger_mirror_values.py` (optional). Data lives in `~/email-ledger/ledger.json` (+ `backups/`, last 30 snapshots, taken before every write).
 
-CONFIG: `OWNER_EMAIL`, `OWNER_NAME_PATTERNS`, `OWN_ADDRESSES`, `BOT_INBOX_REGEX`, `FOCUS_FOLDER`, `DONE_CATEGORY`. `rules.json`: `ignore`/`fyi`/`keep_new` plus `priority` (P1 Do today / P2 This week / P3 Batch; optional `clinical`).
+## Setup
+1. Edit the CONFIG block at the top of `ledger_core.py`: `OWNER_EMAIL`, `OWNER_NAME_PATTERNS` (regexes that match you in From/To, address and display name), `OWN_ADDRESSES`, `BOT_INBOX_REGEX` (the assistant's own inbox; forwards to it are not replies), `FOCUS_FOLDER`, `DONE_CATEGORY`, `CLINICAL_REDACTION`.
+2. Copy `rules.example.json` to `~/email-ledger/rules.json` and replace the placeholder senders/domains with yours (see *Rules* below).
+3. Smoke test: `python3 ledger_core.py ingest --run test --file ingest.example.json && python3 ledger_core.py report` (delete `ledger.json` afterwards).
+4. Only ONE assistant should write the ledger; writes are serialized by a file lock (never delete `ledger.json.lock`).
 
-Threads `T-NNNN` or `G-NNNN`. Statuses: NEW > ASKED > ACTING > WAITING > DECIDED > DONE (`replied|no_action|delegated|filed|baseline_reviewed|done_category`) > FYI > IGNORE. Your reply closes as DONE/replied. Reopen only if a new message is to you or asks something.
+## Data model
+- **Thread** `T-NNNN` (work mailbox) or `G-NNNN` (Gmail, own counter, never merged with work threads). **Message** `T-NNNN.k`. **Decision item** `T-NNNN/a`, `/b`, ...
+- Thread matching, in order: conversation id; hash of normalized subject + participants; same normalized subject with participant overlap. Gmail rows match only by `gmail:<threadId>`. Message dedupe: message id, else hash of sender+subject+sent time.
+- Normalized subject: leading RE/FW/Fwd stripped, whitespace collapsed, case-folded.
+- **Statuses:** `NEW` (not yet shown, or reopened) > `ASKED` (question out to the owner: `asked_at`, `question`, `options`) > `ACTING` (`owner`, `action`) > `WAITING` (`waiting_on`, `recheck_date`) > `DECIDED` (`decision`, `decided_by`) > `DONE` (reason: `replied`, `no_action`, `delegated`, `filed`, `baseline_reviewed`, `done_category`) > `FYI` > `IGNORE` (`ignore_rule`). A thread shows its most open item.
+- **Arrival rules:** your own sent reply closes the thread (`DONE`/`replied`) unless IGNORE; forwards only to yourself or the bot inbox, and meeting accepts/declines, do not count as replies. A closed thread reopens to NEW only for a new message from someone else that is addressed to you or asks something (`?`, "please", "could you", "deadline", ...). `rules.json` `ignore`/`fyi` rules apply on every ingest; `keep_new` beats them.
+- **Folder snapshot** rows (`folder_snapshot: "focus"`) record focus-folder membership, flag and categories. A row carrying your "done" category closes the thread (or sets WAITING if your last reply asked/promised something).
+- **Priority** (`rules.json` `priority`): first matching rule wins; P1 Do today, P2 This week (default), P3 Batch/delegate; FYI/IGNORE = P3; `clinical: true` rules redact the subject in reports.
+- Ingest row (JSON list or TSV): `sender, to, cc, subject, sent ("YYYY-MM-DD HH:MM:SS" local), conversation_id, message_id, from_me, snippet`; optional `source` (`outlook`|`gmail`), `category`, `folder_snapshot`, `categories`, `flagged`.
 
-Commands: `ingest`, `classify --mode morning|evening|weekly`, `set-status` (DONE needs `--reason`), `record-run`, `last-run --next-since`, `report`, `export-sheet-values`. Morning/weekly re-ask ASKED.
+## Commands
+| Command | Use |
+|---|---|
+| `ingest --run R --file F [--auto-ignore-newsletters]` | add rows (Sent first, then Inbox, then focus snapshot) |
+| `classify --mode morning\|evening\|weekly [--since --until --mark-surfaced --skip-category PERSONAL --source all\|outlook\|gmail]` | the report: NEW by tier, FYI/IGNORE counts, replies that closed threads, ASKED re-asks (morning/weekly only), weekly adds aging NEW/ASKED 3+ days and WAITING 7+ days, focus-folder items |
+| `set-status T-0001 STATUS [--reason --question --options --decision --by --owner --action --waiting-on --recheck --rule --note --source]` | record a decision or change status; DONE needs `--reason` from the enum |
+| `record-run`, `last-run [--folder F --next-since]` | window bookkeeping |
+| `baseline --before DATE` | first-run only, with the owner's OK: close never-surfaced NEW threads older than DATE |
+| `report [--thread T-0001]` | counts and open items, or one thread as JSON |
+| `export-sheet-values` | TSV of all threads for the Sheet mirror |
 
-Mirror: run `ledger_mirror_values.py`, clear `Ledger!A:U`, write `values` at `Ledger!A1`.
+When the owner decides something, record it immediately with `set-status` and cite the thread id.
 
-## Activity log (spec only — script not packed)
+## Rules (`rules.json`)
+Case-insensitive regexes. A rule matches on `sender_domains` / `sender_patterns` / `subject_patterns` (OR; `"require_all": true` for AND). Lists: `keep_new`, `ignore`, `fyi`, `question_subject_patterns`, `skip_categories`, and `priority` (`tiers`, `default_tier`, `rules[]` with `tier`, optional `clinical`). Add a rule whenever the same sender keeps costing attention.
 
-**What it does / why it's token-efficient:** one short row per action, so work isn't redone from chat history.
-
-JSONL + Sheet `Log!A:M` (entry_id, timestamp, bot, action, project, summary, artifact_title, artifact_link, other_location, status, needs_owner, related_entry, notes). Helper (not packed): `add`, `pending`, `mark-synced`. No secrets. Placeholders: `LOG_PATH`, `SHEET_ID`, `SHEET_RANGE`, `DRIVE_ROOT_FOLDER_ID`.
+## Google Sheet mirror (optional, daily)
+1. Put your Sheet id in `SHEET_ID` of `ledger_mirror_values.py` (`# CHANGE ME`). Keep the Sheet private to the owner: metadata only, no bodies.
+2. Run `python3 ~/email-ledger/ledger_mirror_values.py` (no network). It prints `{spreadsheetId, range, clear_range, rows, values}`.
+3. With the Google Sheets connector: clear `Ledger!A:U`, then write `values` at `Ledger!A1`. Stay quiet on success; report a failure in one line. (The same `export-sheet-values` TSV also pastes cleanly into any spreadsheet.)
 
 ## Code
-
 ### `ledger_core.py`
 ```python
 #!/usr/bin/env python3
+"""ledger_core.py - thread-status ledger for email triage (condensed, generalized).
+Stores METADATA ONLY (no bodies, no PHI) in ledger.json. Single writer: your triage bot.
+Thread ids: T-NNNN (Outlook/work), G-NNNN (Gmail). Messages T-NNNN.k, decision items T-NNNN/a.
+Subcommands: ingest, classify, record-run, last-run, set-status, report, baseline, export-sheet-values. Writes take a file lock and snapshot a backup first."""
 from __future__ import annotations
-import argparse,csv,fcntl,hashlib,json,os,re,shutil,sys,tempfile
-from datetime import datetime,timedelta
+import argparse, csv, fcntl, hashlib, json, os, re, shutil, sys, tempfile
+from datetime import datetime, timedelta
 from pathlib import Path
+
 # ============================== CONFIG (edit all CHANGE ME) ==============================
 LEDGER_DIR = Path(os.environ.get("LEDGER_DIR", "~/email-ledger")).expanduser()  # CHANGE ME if elsewhere
 OWNER_EMAIL = "you@example.edu"                      # CHANGE ME: your work address (canonical form)
@@ -42,454 +69,724 @@ DONE_CATEGORY = "done"                               # Outlook category meaning 
 SECURITY_ALERT_P1 = True                             # NEW security alerts jump to P1
 CLINICAL_REDACTION = "[sensitive item - details in mailbox only]"  # shown instead of subject for rules with clinical:true
 # =========================================================================================
-_AS='last_sent'
-_AR='message_count'
-_AQ='surfaced_at'
-_AP='folder_snapshots'
-_AO='added_messages'
-_AN='dup_messages'
-_AM='new_threads'
-_AL='reopened_from'
-_AK='parent_thread_id'
-_AJ='recheck_date'
-_AI='next_gmail_thread_num'
-_AH='next_thread_num'
-_AG='%Y-%m-%dT%H:%M'
-_AF='question_subject_patterns'
-_AE='baseline_reviewed'
-_AD='weekly'
-_AC='morning'
-_AB='waiting'
-_AA='clinical'
-_A9='priority'
-_A8='last_updated'
-_A7='first_seen_run'
-_A6='options'
-_A5='question'
-_A4='gmail'
-_A3='subject_participant_index'
-_A2='done_category'
-_A1='replied'
-_A0='window_end'
-_z='in'
-_y='categories'
-_x='sender_email'
-_w='waiting_on'
-_v='cc'
-_u='no_action'
-_t='norm_subject'
-_s='done_reason'
-_r='decided_by'
-_q='decision'
-_p='conversation_index'
-_o='message_index'
-_n='%Y-%m-%d %H:%M:%S'
-_m='category'
-_l='ignore_rule'
-_k='owner'
-_j='decided_at'
-_i='asked_at'
-_h='meta'
-_g='flagged'
-_f='snippet'
-_e='display_subject'
-_d='item_id'
-_c='folders'
-_b='message_id'
-_a='participants'
-_Z='id'
-_Y=' '
-_X='FYI'
-_W='ACTING'
-_V='DECIDED'
-_U='source'
-_T='decisions'
-_S='outlook'
-_R='to'
-_Q='WAITING'
-_P='ASKED'
-_O='DONE'
-_N='sender'
-_M=False
-_L='subject'
-_K='from_me'
-_J='IGNORE'
-_I='conversation_id'
-_H='NEW'
-_G='sent'
-_F='messages'
-_E=True
-_D='threads'
-_C=None
-_B='thread_id'
-_A='status'
-LEDGER_JSON=LEDGER_DIR/'ledger.json'
-RULES_JSON=LEDGER_DIR/'rules.json'
-BACKUP_DIR=LEDGER_DIR/'backups'
-BACKUP_KEEP=30
-STATUSES=_H,_P,_V,_W,_Q,_O,_X,_J
-OPENNESS={_H:60,_P:50,_W:40,_Q:30,_V:20,_O:10,_X:5,_J:0}
-DONE_REASONS=_A1,_u,'delegated','filed',_AE,_A2
-CLOSED=frozenset({_O,_J,_X,_V,_Q,_W})
-TIER_ORDER={'P1':0,'P2':1,'P3':2}
-OWNER_RES=[re.compile(A,re.I)for A in OWNER_NAME_PATTERNS]
-PREFIX_RE=re.compile('^(?:RE|FW|Fwd|Fw)\\s*:\\s*',re.I)
-QUESTION_RE=re.compile('(\\?|\\bplease\\b|\\bcould you\\b|\\bcan you\\b|\\bwould you\\b|\\bneed you to\\b|\\baction required\\b|\\brsvp\\b|\\blet me know\\b|\\bconfirm\\b|\\bkindly\\b|\\brequest(?:ing)?\\b|\\bdo you\\b|\\bare you able\\b|\\breminder\\b|\\bdeadline\\b)',re.I)
-NEWSLETTER_SENDER_RE=re.compile('(newsletter|no-?reply@|noreply@|digest)',re.I)
-NEWSLETTER_SUBJECT_RE=re.compile('(newsletter|webinar|open house|register by|save \\$|% off|price drop)',re.I)
-FOLLOWUP_RE=re.compile("\\?|\\blet me know\\b|\\bplease (send|share|confirm|let|advise|review|reply)\\b|\\bi['\\u2019]ll\\b|\\bi will\\b|\\bfollow(ing)? up\\b|\\bget back to you\\b|\\bcan you\\b|\\bcould you\\b|\\bwaiting (on|for)\\b|\\bkeep me posted\\b",re.I)
-STATE_PREFIXES=['Has attachments','External sender','Unread','Replied','Forwarded','Important','Flagged','Meeting']
-MEETING_RESPONSE_RE=re.compile('^Meeting\\s+(accepted|declined|tentative)\\b',re.I)
-TIME_TAIL_RE=re.compile('\\s+(?:(?P<day>Yesterday|Mon|Tue|Wed|Thu|Fri|Sat|Sun)\\s+)?(?P<time>\\d{1,2}:\\d{2}\\s*(?:AM|PM))\\s*$',re.I)
-EMAIL_SENDER_RE=re.compile('^(?P<sender>\\S+@\\S+(?:\\s+via\\s+\\S+)?)\\s+(?P<subject>.+)$')
-LAST_FIRST_RE=re.compile("^(?P<sender>[A-Za-z][A-Za-z'-]+(?:\\s+(?:de|da|del|van|von|la|le|di)\\s+[A-Za-z][A-Za-z'-]+)?,\\s*[A-Z][A-Za-z'-]+(?:\\s*\\([^)]+\\))?(?:\\s*;\\s*[A-Za-z][A-Za-z' -]+,\\s*[A-Z][A-Za-z'-]+)*)\\s+(?P<subject>.+)$")
-WEEKDAY={'mon':0,'tue':1,'wed':2,'thu':3,'fri':4,'sat':5,'sun':6}
-def now_stamp():return datetime.now().strftime(_n)
-def normalize_subject(s):
-	s=(s or'').strip().replace('–','-').replace('—','-')
-	while PREFIX_RE.match(s):s=PREFIX_RE.sub('',s,1).strip()
-	return re.sub('\\s+',_Y,s).casefold()
-def is_owner(v):return bool(v)and any(A.search(v.strip())for A in OWNER_RES)
-def normalize_participant(p):
-	p=(p or'').strip()
-	if not p:return''
-	if is_owner(p):return OWNER_EMAIL
-	A=re.search('[\\w.+-]+@[\\w.-]+',p);return A.group(0).casefold()if A else re.sub('\\s+',_Y,p).casefold()
-def split_recipients(f):
-	A=(f or'').strip()
-	if not A:return[]
-	B=re.split('\\s*;\\s*',A)if';'in A else re.split('\\s*,\\s*',A)if'@'in A else[A];return[A for A in(normalize_participant(A)for A in B)if A]
-def to_owner(f):return any(A==OWNER_EMAIL or is_owner(A)for A in split_recipients(f))or OWNER_EMAIL in(f or'').casefold()or is_owner(f or'')
-def addressed_to_owner(m):A,B=(m.get(_R)or'').strip(),(m.get(_v)or'').strip();return to_owner(A)or to_owner(B)or not A and not B and not m.get(_K)
-def is_self_forward(m):
-	B=' \uf61f\t'
-	if not re.match('^\\s*(fw|fwd)\\s*:',m.get(_L)or'',re.I):return _M
-	A=[A.strip(B)for A in re.split('[;\\n]',';'.join(A for A in(m.get(_R)or'',m.get(_v)or'')if A))if A.strip(B)];return bool(A)and all(re.search(BOT_INBOX_REGEX,A,re.I)or is_owner(A)or A.lower()in OWN_ADDRESSES for A in A)
-_RULES=_C
-def load_rules(force=_M):
-	global _RULES
-	if _RULES is _C or force:_RULES=json.loads(RULES_JSON.read_text())if RULES_JSON.exists()else{'ignore':[],'fyi':[],'keep_new':[],_AF:[]}
-	return _RULES
-def _pats(ps):return[re.compile(A,re.I)for A in ps or[]]
-def sender_domain(s):A=re.search('@([\\w.-]+)',s or'');return A.group(1).casefold()if A else''
-def rule_matches(rule,sender,subject):
-	K='subject_patterns';J='sender_patterns';G=sender;A=rule;B=sender_domain(G);C=[A.casefold()for A in A.get('sender_domains')or[]];D=bool(C and B and any(B==A or B.endswith('.'+A)for A in C));E=any(A.search(G or'')for A in _pats(A.get(J)));F=any(A.search(subject or'')for A in _pats(A.get(K)));H=bool(C or A.get(J));I=bool(A.get(K))
-	if H and I:return(D or E)and F if A.get('require_all')else D or E or F
-	return D or E if H else F if I else _M
-def standing_rule(sender,subject):
-	A=subject;B=sender;C=load_rules()
-	if any(rule_matches(C,B,A)for C in C.get('keep_new')or[]):return
-	for(D,F)in(('ignore',_J),('fyi',_X)):
-		for E in C.get(D)or[]:
-			if rule_matches(E,B,A):return F,E.get('name')or D
-def looks_like_newsletter(sender,subject):return bool(NEWSLETTER_SENDER_RE.search(sender or'')or NEWSLETTER_SUBJECT_RE.search(subject or''))
-def looks_like_question(subject,snippet=''):A=f"{subject or""} {snippet or""}";return bool(QUESTION_RE.search(A))or any(B.search(A)for B in _pats(load_rules().get(_AF)))
-def normalize_sent(s):
-	s=(s or'').strip().replace('T',_Y)
-	for(A,B)in((_n,19),('%Y-%m-%d %H:%M',16)):
-		try:return datetime.strptime(s[:B],A).strftime(_n)
-		except ValueError:0
-	return s
-def parse_sent_dt(s):
-	try:return datetime.strptime(normalize_sent(s)[:19],_n)
-	except ValueError:return
-def parse_window_arg(v,end=_M):
-	if not v:return
-	v=v.strip().replace(_Y,'T')
-	for B in('%Y-%m-%dT%H:%M:%S',_AG):
-		try:return datetime.strptime(v,B)
-		except ValueError:0
-	A=datetime.strptime(v,'%Y-%m-%d');return A+timedelta(days=1)-timedelta(seconds=1)if end else A
-def sha(raw):return hashlib.sha256(raw.encode()).hexdigest()[:24]
-def participant_key(norm,parts):return sha(norm+'||'+'|'.join(sorted({A for A in parts if A})))
-def empty_ledger():return{'version':2,_AH:1,_AI:1,_D:{},_o:{},_p:{},_A3:{},'runs':[],_h:{'created':now_stamp(),'updated':now_stamp()}}
+LEDGER_JSON = LEDGER_DIR / "ledger.json"
+RULES_JSON = LEDGER_DIR / "rules.json"      # copy rules.example.json -> rules.json
+BACKUP_DIR = LEDGER_DIR / "backups"; BACKUP_KEEP = 30
+
+STATUSES = ("NEW", "ASKED", "DECIDED", "ACTING", "WAITING", "DONE", "FYI", "IGNORE")
+OPENNESS = {"NEW": 60, "ASKED": 50, "ACTING": 40, "WAITING": 30, "DECIDED": 20, "DONE": 10, "FYI": 5, "IGNORE": 0}
+DONE_REASONS = ("replied", "no_action", "delegated", "filed", "baseline_reviewed", "done_category")
+CLOSED = frozenset({"DONE", "IGNORE", "FYI", "DECIDED", "WAITING", "ACTING"})
+TIER_ORDER = {"P1": 0, "P2": 1, "P3": 2}
+OWNER_RES = [re.compile(p, re.I) for p in OWNER_NAME_PATTERNS]
+
+PREFIX_RE = re.compile(r"^(?:RE|FW|Fwd|Fw)\s*:\s*", re.I)
+QUESTION_RE = re.compile(r"(\?|\bplease\b|\bcould you\b|\bcan you\b|\bwould you\b|\bneed you to\b|\baction required\b|\brsvp\b|"
+                         r"\blet me know\b|\bconfirm\b|\bkindly\b|\brequest(?:ing)?\b|\bdo you\b|\bare you able\b|\breminder\b|\bdeadline\b)", re.I)
+NEWSLETTER_SENDER_RE = re.compile(r"(newsletter|no-?reply@|noreply@|digest)", re.I)           # extend via rules.json 'ignore'
+NEWSLETTER_SUBJECT_RE = re.compile(r"(newsletter|webinar|open house|register by|save \$|% off|price drop)", re.I)
+FOLLOWUP_RE = re.compile(r"\?|\blet me know\b|\bplease (send|share|confirm|let|advise|review|reply)\b|\bi['\u2019]ll\b|\bi will\b|"
+                         r"\bfollow(ing)? up\b|\bget back to you\b|\bcan you\b|\bcould you\b|\bwaiting (on|for)\b|\bkeep me posted\b", re.I)
+STATE_PREFIXES = ["Has attachments", "External sender", "Unread", "Replied", "Forwarded", "Important", "Flagged", "Meeting"]
+MEETING_RESPONSE_RE = re.compile(r"^Meeting\s+(accepted|declined|tentative)\b", re.I)
+TIME_TAIL_RE = re.compile(r"\s+(?:(?P<day>Yesterday|Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+)?(?P<time>\d{1,2}:\d{2}\s*(?:AM|PM))\s*$", re.I)
+EMAIL_SENDER_RE = re.compile(r"^(?P<sender>\S+@\S+(?:\s+via\s+\S+)?)\s+(?P<subject>.+)$")
+LAST_FIRST_RE = re.compile(r"^(?P<sender>[A-Za-z][A-Za-z'-]+(?:\s+(?:de|da|del|van|von|la|le|di)\s+[A-Za-z][A-Za-z'-]+)?,\s*[A-Z][A-Za-z'-]+"
+                           r"(?:\s*\([^)]+\))?(?:\s*;\s*[A-Za-z][A-Za-z' -]+,\s*[A-Z][A-Za-z'-]+)*)\s+(?P<subject>.+)$")
+WEEKDAY = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+
+# --------------------------------- basics ---------------------------------
+def now_stamp() -> str: return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+def normalize_subject(s: str) -> str:
+    s = (s or "").strip().replace("\u2013", "-").replace("\u2014", "-")
+    while PREFIX_RE.match(s): s = PREFIX_RE.sub("", s, 1).strip()
+    return re.sub(r"\s+", " ", s).casefold()
+
+def is_owner(v: str) -> bool: return bool(v) and any(p.search(v.strip()) for p in OWNER_RES)
+
+def normalize_participant(p: str) -> str:
+    p = (p or "").strip()
+    if not p: return ""
+    if is_owner(p): return OWNER_EMAIL
+    m = re.search(r"[\w.+-]+@[\w.-]+", p)
+    return m.group(0).casefold() if m else re.sub(r"\s+", " ", p).casefold()
+
+def split_recipients(f: str) -> list:
+    raw = (f or "").strip()
+    if not raw: return []
+    parts = re.split(r"\s*;\s*", raw) if ";" in raw else (re.split(r"\s*,\s*", raw) if "@" in raw else [raw])
+    return [x for x in (normalize_participant(p) for p in parts) if x]
+
+def to_owner(f: str) -> bool:
+    return any(p == OWNER_EMAIL or is_owner(p) for p in split_recipients(f)) or OWNER_EMAIL in (f or "").casefold() or is_owner(f or "")
+
+def addressed_to_owner(m: dict) -> bool:
+    to, cc = (m.get("to") or "").strip(), (m.get("cc") or "").strip()
+    return to_owner(to) or to_owner(cc) or (not to and not cc and not m.get("from_me"))  # inbox rows often lack To
+
+def is_self_forward(m: dict) -> bool:
+    """FW:/Fwd: sent only to your own addresses or the bot inbox = not a human reply."""
+    if not re.match(r"^\s*(fw|fwd)\s*:", m.get("subject") or "", re.I): return False
+    parts = [p.strip(" \uf61f\t") for p in re.split(r"[;\n]", ";".join(x for x in (m.get("to") or "", m.get("cc") or "") if x)) if p.strip(" \uf61f\t")]
+    return bool(parts) and all(re.search(BOT_INBOX_REGEX, p, re.I) or is_owner(p) or p.lower() in OWN_ADDRESSES for p in parts)
+
+_RULES = None
+def load_rules(force=False) -> dict:
+    global _RULES
+    if _RULES is None or force:
+        _RULES = json.loads(RULES_JSON.read_text()) if RULES_JSON.exists() else {
+            "ignore": [], "fyi": [], "keep_new": [], "question_subject_patterns": []}
+    return _RULES
+
+def _pats(ps): return [re.compile(p, re.I) for p in ps or []]
+def sender_domain(s: str) -> str:
+    m = re.search(r"@([\w.-]+)", s or ""); return m.group(1).casefold() if m else ""
+
+def rule_matches(rule: dict, sender: str, subject: str) -> bool:
+    sd = sender_domain(sender); doms = [d.casefold() for d in rule.get("sender_domains") or []]
+    dh = bool(doms and sd and any(sd == d or sd.endswith("." + d) for d in doms))
+    sh = any(p.search(sender or "") for p in _pats(rule.get("sender_patterns")))
+    jh = any(p.search(subject or "") for p in _pats(rule.get("subject_patterns")))
+    has_s = bool(doms or rule.get("sender_patterns")); has_j = bool(rule.get("subject_patterns"))
+    if has_s and has_j: return ((dh or sh) and jh) if rule.get("require_all") else (dh or sh or jh)
+    return (dh or sh) if has_s else (jh if has_j else False)
+
+def standing_rule(sender: str, subject: str):
+    R = load_rules()
+    if any(rule_matches(r, sender, subject) for r in R.get("keep_new") or []): return None
+    for key, bucket in (("ignore", "IGNORE"), ("fyi", "FYI")):
+        for r in R.get(key) or []:
+            if rule_matches(r, sender, subject): return bucket, r.get("name") or key
+    return None
+
+def looks_like_newsletter(sender, subject) -> bool:
+    return bool(NEWSLETTER_SENDER_RE.search(sender or "") or NEWSLETTER_SUBJECT_RE.search(subject or ""))
+
+def looks_like_question(subject, snippet="") -> bool:
+    t = f"{subject or ''} {snippet or ''}"
+    return bool(QUESTION_RE.search(t)) or any(p.search(t) for p in _pats(load_rules().get("question_subject_patterns")))
+
+def normalize_sent(s: str) -> str:
+    s = (s or "").strip().replace("T", " ")
+    for fmt, n in (("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%d %H:%M", 16)):
+        try: return datetime.strptime(s[:n], fmt).strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError: pass
+    return s
+
+def parse_sent_dt(s: str):
+    try: return datetime.strptime(normalize_sent(s)[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError: return None
+
+def parse_window_arg(v, end=False):
+    """YYYY-MM-DD[THH:MM[:SS]] local wall time; date-only --until = end of that day."""
+    if not v: return None
+    v = v.strip().replace(" ", "T")
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"):
+        try: return datetime.strptime(v, fmt)
+        except ValueError: pass
+    d = datetime.strptime(v, "%Y-%m-%d")
+    return d + timedelta(days=1) - timedelta(seconds=1) if end else d
+
+def sha(raw: str) -> str: return hashlib.sha256(raw.encode()).hexdigest()[:24]
+def participant_key(norm, parts) -> str: return sha(norm + "||" + "|".join(sorted({p for p in parts if p})))
+
+# --------------------------------- storage ---------------------------------
+def empty_ledger() -> dict:
+    return {"version": 2, "next_thread_num": 1, "next_gmail_thread_num": 1, "threads": {}, "message_index": {},
+            "conversation_index": {}, "subject_participant_index": {}, "runs": [], "meta": {"created": now_stamp(), "updated": now_stamp()}}
+
 class LedgerLock:
-	def __enter__(A):LEDGER_DIR.mkdir(parents=_E,exist_ok=_E);A._fh=open(str(LEDGER_JSON)+'.lock','a+');fcntl.flock(A._fh.fileno(),fcntl.LOCK_EX);return A
-	def __exit__(A,*B):fcntl.flock(A._fh.fileno(),fcntl.LOCK_UN);A._fh.close()
-	def load(A):return json.loads(LEDGER_JSON.read_text())if LEDGER_JSON.exists()else empty_ledger()
-	def save(E,data):
-		data.setdefault(_h,{})['updated']=now_stamp()
-		if LEDGER_JSON.exists():
-			BACKUP_DIR.mkdir(exist_ok=_E);shutil.copy2(LEDGER_JSON,BACKUP_DIR/f"ledger.{datetime.now():%Y%m%d-%H%M%S-%f}.json")
-			for A in sorted(BACKUP_DIR.glob('ledger.*.json'))[:-BACKUP_KEEP]:A.unlink()
-		B,C=tempfile.mkstemp(prefix='ledger.',suffix='.tmp',dir=str(LEDGER_DIR))
-		with open(B,'w')as D:json.dump(data,D,indent=2,ensure_ascii=_M)
-		Path(C).replace(LEDGER_JSON)
-def load_ledger():
-	with LedgerLock()as A:return A.load()
-def update_ledger(mut):
-	with LedgerLock()as B:A=B.load();mut(A);B.save(A);return A
-PREFIX_COUNTER={_S:('T',_AH),_A4:('G',_AI)}
-def alloc_thread_id(data,source=_S):C,A=PREFIX_COUNTER.get(source,PREFIX_COUNTER[_S]);B=int(data.get(A,1));data[A]=B+1;return f"{C}-{B:04d}"
-def thread_source(th):return th.get('mailbox')or _S
-def next_msg_index(th):A=[int(A[_Z].rsplit('.',1)[1])for A in th.get(_F)or[]if'.'in A.get(_Z,'')];return(max(A)if A else len(th.get(_F)or[]))+1
-def next_decision_letter(th):B={A.get(_d,'').rsplit('/',1)[-1]for A in th.get(_T)or[]};return next(chr(97+A)for A in range(26)if chr(97+A)not in B)
+    """Exclusive flock around read-modify-write; snapshot to backups/ before every save; atomic replace."""
+    def __enter__(self):
+        LEDGER_DIR.mkdir(parents=True, exist_ok=True)
+        self._fh = open(str(LEDGER_JSON) + ".lock", "a+"); fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX); return self
+    def __exit__(self, *a): fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN); self._fh.close()
+    def load(self) -> dict: return json.loads(LEDGER_JSON.read_text()) if LEDGER_JSON.exists() else empty_ledger()
+    def save(self, data: dict):
+        data.setdefault("meta", {})["updated"] = now_stamp()
+        if LEDGER_JSON.exists():
+            BACKUP_DIR.mkdir(exist_ok=True)
+            shutil.copy2(LEDGER_JSON, BACKUP_DIR / f"ledger.{datetime.now():%Y%m%d-%H%M%S-%f}.json")
+            for old in sorted(BACKUP_DIR.glob("ledger.*.json"))[:-BACKUP_KEEP]: old.unlink()
+        fd, tmp = tempfile.mkstemp(prefix="ledger.", suffix=".tmp", dir=str(LEDGER_DIR))
+        with open(fd, "w") as f: json.dump(data, f, indent=2, ensure_ascii=False)
+        Path(tmp).replace(LEDGER_JSON)
+
+def load_ledger() -> dict:
+    with LedgerLock() as lk: return lk.load()
+
+def update_ledger(mut) -> dict:
+    with LedgerLock() as lk:
+        d = lk.load(); mut(d); lk.save(d); return d
+
+# ------------------------------ threads & messages ------------------------------
+PREFIX_COUNTER = {"outlook": ("T", "next_thread_num"), "gmail": ("G", "next_gmail_thread_num")}
+def alloc_thread_id(data, source="outlook") -> str:
+    p, c = PREFIX_COUNTER.get(source, PREFIX_COUNTER["outlook"]); n = int(data.get(c, 1)); data[c] = n + 1
+    return f"{p}-{n:04d}"
+
+def thread_source(th) -> str: return th.get("mailbox") or "outlook"
+def next_msg_index(th) -> int:
+    nums = [int(m["id"].rsplit(".", 1)[1]) for m in th.get("messages") or [] if "." in m.get("id", "")]
+    return (max(nums) if nums else len(th.get("messages") or [])) + 1
+
+def next_decision_letter(th) -> str:
+    used = {d.get("item_id", "").rsplit("/", 1)[-1] for d in th.get("decisions") or []}
+    return next(chr(97 + i) for i in range(26) if chr(97 + i) not in used)
+
 def recompute_thread_status(th):
-	C=th.get(_T)or[]
-	if not C:return
-	A=max(C,key=lambda d:OPENNESS.get(d.get(_A,_O),0));th[_A]=A[_A]
-	for B in(_i,_q,_r,_j,_U,_k,'action',_w,_AJ,_s,_l,_A5,_A6):
-		if A.get(B)is not _C:th[B]=A[B]
-def find_thread_for_message(data,msg):
-	C=msg;A=data;D=C.get(_U)or _S;F=(C.get(_I)or'').strip()
-	if F and F in A[_p]:
-		B=A[_p][F]
-		if thread_source(A[_D].get(B,{}))==D:return B
-	if D!=_S:return
-	G=normalize_subject(C.get(_L)or'')
-	if not G:return
-	H=set(split_recipients(C.get(_R)or''));I=normalize_participant(C.get(_N)or'')
-	if I:H.add(I)
-	B=A[_A3].get(participant_key(G,H))
-	if B and thread_source(A[_D].get(B,{}))==D:return B
-	E=[A for A in A[_D].values()if A.get(_t)==G and thread_source(A)==D]
-	if E:
-		J=sorted(((len(H&set(A.get(_a)or[])),A[_B])for A in E),reverse=_E)
-		if J[0][0]>0 or len(E)==1:return J[0][1]
-		return sorted(A[_B]for A in E)[0]
-def ensure_thread(data,msg,run):
-	D=data;B=msg;F=set(split_recipients(B.get(_R)or''));H=normalize_participant(B.get(_N)or'')
-	if H:F.add(H)
-	E=(B.get(_I)or'').strip();C=find_thread_for_message(D,B)
-	if C:
-		A=D[_D][C];A[_a]=sorted(set(A.get(_a)or[])|F)
-		if E:A[_I]=E;D[_p][E]=C
-	else:
-		G=B.get(_U)or _S;C=alloc_thread_id(D,G);I=normalize_subject(B.get(_L)or'');A={_B:C,_I:E or _C,_t:I,_e:(B.get(_L)or'').strip(),_a:sorted(F),_AK:_C,_A:_H,_F:[],_T:[],_A7:run}
-		if G!=_S:A['mailbox']=G;A[_m]=B.get(_m)or'PERSONAL'
-		D[_D][C]=A
-		if E:D[_p][E]=C
-	D[_A3][participant_key(A[_t],A[_a])]=C;A[_A8]=now_stamp();return A
-def msg_keys(msg):A=msg;B=['mid:'+A[_b]]if(A.get(_b)or'').strip()else[];return B+['fb:'+sha(f"{normalize_participant(A.get(_N)or"")}|{normalize_subject(A.get(_L)or"")}|{normalize_sent(A.get(_G)or"")}")]
-def add_message(data,th,msg,run):
-	B=data;A=msg;D=msg_keys(A)
-	for C in D:
-		if C in B[_o]:
-			for H in B[_D].values():
-				for E in H.get(_F)or[]:
-					if E[_Z]==B[_o][C]:return E,_M
-	F=f"{th[_B]}.{next_msg_index(th)}";G={_Z:F,_N:(A.get(_N)or'').strip(),_R:(A.get(_R)or'').strip(),_L:(A.get(_L)or'').strip(),_G:normalize_sent(A.get(_G)or''),_I:(A.get(_I)or'').strip()or _C,_b:(A.get(_b)or'').strip()or _C,_K:bool(A.get(_K))or is_owner(A.get(_N)or''),_f:(A.get(_f)or'').strip(),_A7:run};th[_F].append(G)
-	for C in D:B[_o][C]=F
-	th[_A8]=now_stamp();return G,_E
-def set_bucket(th,bucket,rule):D='fyi_rule';C=rule;A=bucket;B=th;B[_A]=A;B[_l if A==_J else D]=C;B.pop(D if A==_J else _l,_C);E={_d:f"{B[_B]}/{next_decision_letter(B)}",_A:A,_j:now_stamp(),_U:'standing rule',_q:f"{A}:{C}",_r:'system',_l if A==_J else D:C};B.setdefault(_T,[]).append(E)
-def add_done(th,reason,source,decision,when=_C,by='system'):
-	B=source;C=reason;A=th
-	for D in A.get(_T)or[]:
-		if D.get(_A)in(_H,_P,_V,_W,_Q):D.update(status=_O,done_reason=C,closed_by=B)
-	A.setdefault(_T,[]).append({_d:f"{A[_B]}/{next_decision_letter(A)}",_A:_O,_s:C,_j:when or now_stamp(),_U:B,_q:decision,_r:by});A.update(status=_O,done_reason=C,source=B,decided_at=when or now_stamp())
-def apply_rules(th,msg,auto_newsletters):
-	B=msg;A=th;D=B.get(_L)or A.get(_e)or'';E=f"{B.get(_N)or""} {B.get(_x)or""}".strip()
-	if A[_A]not in(_P,_V,_W,_Q,_O):
-		C=standing_rule(E,D)
-		if C and A[_A]in(_H,_J,_X)and(A[_A]==_H or A[_A]==C[0]):set_bucket(A,*C)
-		elif not C and auto_newsletters and A[_A]==_H and looks_like_newsletter(E,D):set_bucket(A,_J,'newsletter')
-	if B.get(_K):
-		if re.search(BOT_INBOX_REGEX,B.get(_R)or'',re.I)or is_self_forward(B):return
-		if D.strip().lower().startswith(('accepted:','declined:','tentative:')):
-			if A[_A]==_H and len(A[_F])<=1:add_done(A,_u,'auto: meeting response','Meeting response in Sent',B.get(_G))
-		elif A[_A]!=_J:add_done(A,_A1,'auto: owner sent reply','Owner replied',B.get(_G),by=_k)
-		return
-	C=standing_rule(E,D)
-	if C:set_bucket(A,*C);return
-	if A[_A]in CLOSED:
-		F,G=addressed_to_owner(B),looks_like_question(D,B.get(_f)or'')
-		if F or G:A.update(reopened_from=A[_A],reopened_at=now_stamp(),reopen_message_id=B[_Z],status=_H,reopen_note=f"Reopened from {A[_AL]}: inbound {B[_Z]} ({"to owner"if F else"question/request"})")
-def normalize_row(m):
-	F='gmail:';m=dict(m);D=(m.get(_U)or _S).strip().lower()
-	if D==_A4:
-		for E in(_I,_b):
-			C=(m.get(E)or'').strip()
-			if C and not C.startswith(F):m[E]=F+C
-		m.setdefault(_m,'PERSONAL')
-	B=m.get(_K,_M);B=B.strip().lower()in('1','true','yes','y')if isinstance(B,str)else bool(B);A=lambda k:(m.get(k)or'').strip();return{_N:A(_N),_R:A(_R),_v:A(_v),_x:A(_x),_L:A(_L),_G:normalize_sent(m.get(_G)or''),_I:A(_I)or _C,_b:A(_b)or _C,_K:B,_f:A(_f),_U:D,_m:A(_m).upper()or _C}
-def parse_ingest(path,fmt):
-	B=fmt;C=path
-	if B=='auto':B='json'if C.suffix.lower()=='.json'else'tsv'
-	if B=='json':A=json.loads(C.read_text());A=A[_F]if isinstance(A,dict)else A
-	else:A=list(csv.DictReader(C.open(),delimiter='\t'))
-	return A,[normalize_row(A)for A in A]
-def ingest_messages(data,msgs,run,auto_newsletters=_M):
-	D=data;B=dict(added_messages=0,dup_messages=0,new_threads=0,reopened=0);E=set(D[_D])
-	for C in msgs:
-		if not C.get(_L)and not C.get(_N):continue
-		A=ensure_thread(D,C,run)
-		if A[_B]not in E:B[_AM]+=1;E.add(A[_B])
-		G=A[_A];F,H=add_message(D,A,C,run)
-		if not H:B[_AN]+=1;continue
-		B[_AO]+=1;apply_rules(A,{**C,_Z:F[_Z],_K:F[_K]},auto_newsletters)
-		if G in CLOSED and A[_A]==_H:B['reopened']+=1
-	return B
-def thread_by_convid(data,cid):A=cid;return next((B for B in data[_D].values()if A and(B.get(_I)==A or any(B.get(_I)==A for B in B.get(_F)or[]))),_C)
-def has_done_category(cats):return any((A or'').strip().casefold()==DONE_CATEGORY.casefold()for A in cats or[])
-def apply_done_category(t,row_sent):
-	D='auto: done category';B=parse_sent_dt(row_sent or'')
-	if B and any(not A.get(_K)and(parse_sent_dt(A.get(_G)or'')or B)>B for A in t[_F]):return'skipped_newer_inbound'
-	if t[_A]in(_J,_X):return'unchanged_'+t[_A].lower()
-	A=sorted((A for A in t[_F]if A.get(_K)and not is_self_forward(A)),key=lambda m:m.get(_G)or'')
-	if A and FOLLOWUP_RE.search(A[-1].get(_f)or A[-1].get(_L)or''):
-		for C in t.get(_T)or[]:
-			if C.get(_A)in(_H,_P,_V,_W):C.update(status=_O,done_reason=_A2)
-		t.setdefault(_T,[]).append({_d:f"{t[_B]}/{next_decision_letter(t)}",_A:_Q,_w:"reply to owner's last message",_j:now_stamp(),_U:D,_r:_k});t.update(status=_Q,waiting_since=A[-1].get(_G));return _Q
-	add_done(t,_A2,D,'Done category'+(''if A else', no reply'),by=_k);return'DONE(done_category)'
-def apply_folder_snapshot(data,folder,rows,run):
-	P='first_seen';O='done_rows';N='rows';I='results';F=rows;G=data;D=folder;E=now_stamp();J=set();B={N:len(F),O:0,_g:0,I:{}}
-	for C in F:
-		A=thread_by_convid(G,C.get(_I)or'')
-		if not A:continue
-		J.add(A[_B]);K=(A.get(_c)or{}).get(D)or{};L=list(C.get(_y)or[]);A.setdefault(_c,{})[D]={_z:_E,_g:bool(C.get(_g)),_y:L,'seen_at':E,'run':run,P:K.get(P)or E};B[_g]+=bool(C.get(_g))
-		if has_done_category(L):
-			B[O]+=1
-			if not has_done_category(K.get(_y))or A[_A]in(_H,_P):M=apply_done_category(A,C.get(_G)or'');B[I][M]=B[I].get(M,0)+1
-	for A in G[_D].values():
-		H=(A.get(_c)or{}).get(D)
-		if H and H.get(_z)and A[_B]not in J:H.update({_z:_M,'left_at':E})
-	G[_h].setdefault(_AP,{})[D]={'at':E,'run':run,N:len(F)};return B
-def strip_state_prefixes(label):
-	D,A,C=[],label.strip(),_E
-	while C and A:
-		C=_M
-		for B in STATE_PREFIXES:
-			if A.startswith(B+_Y)or A==B:D.append(B);A=A[len(B):].lstrip();C=_E;break
-	return D,A
-def resolve_received(day,tm,asof):
-	C=day;B=asof;D=datetime.strptime(tm.strip().upper(),'%I:%M %p')
-	if not C:A=B.date()
-	elif C.lower()=='yesterday':A=(B-timedelta(days=1)).date()
-	else:A=(B-timedelta(days=(B.weekday()-WEEKDAY[C[:3].lower()])%7)).date()
-	return datetime(A.year,A.month,A.day,D.hour,D.minute).strftime(_n)
-def split_sender_subject(mid):
-	A=mid;A=A.strip()
-	for F in(EMAIL_SENDER_RE,LAST_FIRST_RE):
-		D=F.match(A)
-		if D:return D.group(_N).strip(),D.group(_L).strip()
-	C=re.search('\\b(?:RE|FW|Fwd|Fw)\\s*:',A,re.I)
-	if C and C.start()>0:return A[:C.start()].strip(),A[C.start():].strip()
-	B=A.split()
-	if len(B)>=3 and B[0][0].isupper()and B[1][0].isupper():return _Y.join(B[:2]),_Y.join(B[2:])
-	E=A.split(_C,1);return(E[0],E[1])if len(E)==2 else('',A)
-def parse_aria_label(label,asof,folder):
-	G='Sent';F=folder;C=label.strip()
-	if not C or F==G and MEETING_RESPONSE_RE.match(C):return
-	H,A=strip_state_prefixes(C);A=re.sub('\\s+No items selected\\s*$','',A,flags=re.I);B=TIME_TAIL_RE.search(A)
-	if not B:return
-	D,I=split_sender_subject(A[:B.start()]);E=F==G
-	if E and re.search(BOT_INBOX_REGEX,D,re.I):return
-	return{_N:D,_R:D if E else'',_L:I,_G:resolve_received(B.group('day'),B.group('time'),asof),_I:_C,_b:_C,_K:E,_f:'','_flags':H}
+    ds = th.get("decisions") or []
+    if not ds: return
+    best = max(ds, key=lambda d: OPENNESS.get(d.get("status", "DONE"), 0)); th["status"] = best["status"]
+    for k in ("asked_at", "decision", "decided_by", "decided_at", "source", "owner", "action", "waiting_on", "recheck_date",
+              "done_reason", "ignore_rule", "question", "options"):
+        if best.get(k) is not None: th[k] = best[k]
+
+def find_thread_for_message(data, msg):
+    src = msg.get("source") or "outlook"; cid = (msg.get("conversation_id") or "").strip()
+    if cid and cid in data["conversation_index"]:
+        hit = data["conversation_index"][cid]
+        if thread_source(data["threads"].get(hit, {})) == src: return hit
+    if src != "outlook": return None                       # Gmail threads match ONLY by threadId
+    norm = normalize_subject(msg.get("subject") or "")
+    if not norm: return None
+    parts = set(split_recipients(msg.get("to") or "")); sp = normalize_participant(msg.get("sender") or "")
+    if sp: parts.add(sp)
+    hit = data["subject_participant_index"].get(participant_key(norm, parts))
+    if hit and thread_source(data["threads"].get(hit, {})) == src: return hit
+    same = [t for t in data["threads"].values() if t.get("norm_subject") == norm and thread_source(t) == src]
+    if same:
+        scored = sorted(((len(parts & set(t.get("participants") or [])), t["thread_id"]) for t in same), reverse=True)
+        if scored[0][0] > 0 or len(same) == 1: return scored[0][1]
+        return sorted(t["thread_id"] for t in same)[0]
+    return None
+
+def ensure_thread(data, msg, run) -> dict:
+    parts = set(split_recipients(msg.get("to") or "")); sp = normalize_participant(msg.get("sender") or "")
+    if sp: parts.add(sp)
+    cid = (msg.get("conversation_id") or "").strip(); tid = find_thread_for_message(data, msg)
+    if tid:
+        th = data["threads"][tid]; th["participants"] = sorted(set(th.get("participants") or []) | parts)
+        if cid: th["conversation_id"] = cid; data["conversation_index"][cid] = tid
+    else:
+        src = msg.get("source") or "outlook"; tid = alloc_thread_id(data, src); norm = normalize_subject(msg.get("subject") or "")
+        th = {"thread_id": tid, "conversation_id": cid or None, "norm_subject": norm, "display_subject": (msg.get("subject") or "").strip(),
+              "participants": sorted(parts), "parent_thread_id": None, "status": "NEW", "messages": [], "decisions": [], "first_seen_run": run}
+        if src != "outlook": th["mailbox"] = src; th["category"] = msg.get("category") or "PERSONAL"
+        data["threads"][tid] = th
+        if cid: data["conversation_index"][cid] = tid
+    data["subject_participant_index"][participant_key(th["norm_subject"], th["participants"])] = tid
+    th["last_updated"] = now_stamp(); return th
+
+def msg_keys(msg) -> list:
+    keys = ["mid:" + msg["message_id"]] if (msg.get("message_id") or "").strip() else []
+    return keys + ["fb:" + sha(f"{normalize_participant(msg.get('sender') or '')}|{normalize_subject(msg.get('subject') or '')}|{normalize_sent(msg.get('sent') or '')}")]
+
+def add_message(data, th, msg, run):
+    keys = msg_keys(msg)
+    for k in keys:
+        if k in data["message_index"]:
+            for t in data["threads"].values():
+                for m in t.get("messages") or []:
+                    if m["id"] == data["message_index"][k]: return m, False
+    mid = f"{th['thread_id']}.{next_msg_index(th)}"
+    rec = {"id": mid, "sender": (msg.get("sender") or "").strip(), "to": (msg.get("to") or "").strip(), "subject": (msg.get("subject") or "").strip(),
+           "sent": normalize_sent(msg.get("sent") or ""), "conversation_id": (msg.get("conversation_id") or "").strip() or None,
+           "message_id": (msg.get("message_id") or "").strip() or None, "from_me": bool(msg.get("from_me")) or is_owner(msg.get("sender") or ""),
+           "snippet": (msg.get("snippet") or "").strip(), "first_seen_run": run}
+    th["messages"].append(rec)
+    for k in keys: data["message_index"][k] = mid
+    th["last_updated"] = now_stamp(); return rec, True
+
+def set_bucket(th, bucket, rule):
+    th["status"] = bucket; th["ignore_rule" if bucket == "IGNORE" else "fyi_rule"] = rule
+    th.pop("fyi_rule" if bucket == "IGNORE" else "ignore_rule", None)
+    item = {"item_id": f"{th['thread_id']}/{next_decision_letter(th)}", "status": bucket, "decided_at": now_stamp(), "source": "standing rule",
+            "decision": f"{bucket}:{rule}", "decided_by": "system", "ignore_rule" if bucket == "IGNORE" else "fyi_rule": rule}
+    th.setdefault("decisions", []).append(item)
+
+def add_done(th, reason, source, decision, when=None, by="system"):
+    for d in th.get("decisions") or []:
+        if d.get("status") in ("NEW", "ASKED", "DECIDED", "ACTING", "WAITING"): d.update(status="DONE", done_reason=reason, closed_by=source)
+    th.setdefault("decisions", []).append({"item_id": f"{th['thread_id']}/{next_decision_letter(th)}", "status": "DONE", "done_reason": reason,
+                                           "decided_at": when or now_stamp(), "source": source, "decision": decision, "decided_by": by})
+    th.update(status="DONE", done_reason=reason, source=source, decided_at=when or now_stamp())
+
+def apply_rules(th, msg, auto_newsletters):
+    """Standing IGNORE/FYI rules (never downgrade an open or decided thread), then arrival rules."""
+    subj = msg.get("subject") or th.get("display_subject") or ""; sender = f"{msg.get('sender') or ''} {msg.get('sender_email') or ''}".strip()
+    if th["status"] not in ("ASKED", "DECIDED", "ACTING", "WAITING", "DONE"):
+        hit = standing_rule(sender, subj)
+        if hit and th["status"] in ("NEW", "IGNORE", "FYI") and (th["status"] == "NEW" or th["status"] == hit[0]): set_bucket(th, *hit)
+        elif not hit and auto_newsletters and th["status"] == "NEW" and looks_like_newsletter(sender, subj): set_bucket(th, "IGNORE", "newsletter")
+    if msg.get("from_me"):
+        if re.search(BOT_INBOX_REGEX, msg.get("to") or "", re.I) or is_self_forward(msg): return     # bot forwards are not replies
+        if subj.strip().lower().startswith(("accepted:", "declined:", "tentative:")):
+            if th["status"] == "NEW" and len(th["messages"]) <= 1: add_done(th, "no_action", "auto: meeting response", "Meeting response in Sent", msg.get("sent"))
+        elif th["status"] != "IGNORE": add_done(th, "replied", "auto: owner sent reply", "Owner replied", msg.get("sent"), by="owner")
+        return
+    hit = standing_rule(sender, subj)
+    if hit: set_bucket(th, *hit); return
+    if th["status"] in CLOSED:                    # reopen only if addressed to owner or it asks something
+        to_me, asks = addressed_to_owner(msg), looks_like_question(subj, msg.get("snippet") or "")
+        if to_me or asks:
+            th.update(reopened_from=th["status"], reopened_at=now_stamp(), reopen_message_id=msg["id"], status="NEW",
+                      reopen_note=f"Reopened from {th['reopened_from']}: inbound {msg['id']} ({'to owner' if to_me else 'question/request'})")
+
+# --------------------------------- ingest ---------------------------------
+def normalize_row(m: dict) -> dict:
+    m = dict(m); src = (m.get("source") or "outlook").strip().lower()
+    if src == "gmail":                           # namespace Gmail ids so they never collide with Outlook ids
+        for k in ("conversation_id", "message_id"):
+            v = (m.get(k) or "").strip()
+            if v and not v.startswith("gmail:"): m[k] = "gmail:" + v
+        m.setdefault("category", "PERSONAL")
+    fm = m.get("from_me", False); fm = fm.strip().lower() in ("1", "true", "yes", "y") if isinstance(fm, str) else bool(fm)
+    g = lambda k: (m.get(k) or "").strip()
+    return {"sender": g("sender"), "to": g("to"), "cc": g("cc"), "sender_email": g("sender_email"), "subject": g("subject"),
+            "sent": normalize_sent(m.get("sent") or ""), "conversation_id": g("conversation_id") or None, "message_id": g("message_id") or None,
+            "from_me": fm, "snippet": g("snippet"), "source": src, "category": g("category").upper() or None}
+
+def parse_ingest(path: Path, fmt: str):
+    if fmt == "auto": fmt = "json" if path.suffix.lower() == ".json" else "tsv"
+    if fmt == "json":
+        raw = json.loads(path.read_text()); raw = raw["messages"] if isinstance(raw, dict) else raw
+    else: raw = list(csv.DictReader(path.open(), delimiter="\t"))
+    return raw, [normalize_row(r) for r in raw]
+
+def ingest_messages(data, msgs, run, auto_newsletters=False) -> dict:
+    st = dict(added_messages=0, dup_messages=0, new_threads=0, reopened=0); before = set(data["threads"])
+    for msg in msgs:
+        if not msg.get("subject") and not msg.get("sender"): continue
+        th = ensure_thread(data, msg, run)
+        if th["thread_id"] not in before: st["new_threads"] += 1; before.add(th["thread_id"])
+        prev = th["status"]; rec, new = add_message(data, th, msg, run)
+        if not new: st["dup_messages"] += 1; continue
+        st["added_messages"] += 1; apply_rules(th, {**msg, "id": rec["id"], "from_me": rec["from_me"]}, auto_newsletters)
+        if prev in CLOSED and th["status"] == "NEW": st["reopened"] += 1
+    return st
+
+def thread_by_convid(data, cid):
+    return next((t for t in data["threads"].values() if cid and (t.get("conversation_id") == cid or any(m.get("conversation_id") == cid for m in t.get("messages") or []))), None)
+
+def has_done_category(cats) -> bool: return any((c or "").strip().casefold() == DONE_CATEGORY.casefold() for c in cats or [])
+
+def apply_done_category(t, row_sent) -> str:
+    """Outlook 'done' category: nothing pending on the owner. Owner's last reply that asks/promises -> WAITING else DONE."""
+    rdt = parse_sent_dt(row_sent or "")
+    if rdt and any(not m.get("from_me") and (parse_sent_dt(m.get("sent") or "") or rdt) > rdt for m in t["messages"]): return "skipped_newer_inbound"
+    if t["status"] in ("IGNORE", "FYI"): return "unchanged_" + t["status"].lower()
+    mine = sorted((m for m in t["messages"] if m.get("from_me") and not is_self_forward(m)), key=lambda m: m.get("sent") or "")
+    if mine and FOLLOWUP_RE.search(mine[-1].get("snippet") or mine[-1].get("subject") or ""):
+        for d in t.get("decisions") or []:
+            if d.get("status") in ("NEW", "ASKED", "DECIDED", "ACTING"): d.update(status="DONE", done_reason="done_category")
+        t.setdefault("decisions", []).append({"item_id": f"{t['thread_id']}/{next_decision_letter(t)}", "status": "WAITING", "waiting_on": "reply to owner's last message",
+                                              "decided_at": now_stamp(), "source": "auto: done category", "decided_by": "owner"})
+        t.update(status="WAITING", waiting_since=mine[-1].get("sent")); return "WAITING"
+    add_done(t, "done_category", "auto: done category", "Done category" + ("" if mine else ", no reply"), by="owner"); return "DONE(done_category)"
+
+def apply_folder_snapshot(data, folder, rows, run) -> dict:
+    """List-only snapshot of a folder (membership, flag, categories). Never adds messages to known threads."""
+    stamp = now_stamp(); present = set(); st = {"rows": len(rows), "done_rows": 0, "flagged": 0, "results": {}}
+    for r in rows:
+        t = thread_by_convid(data, r.get("conversation_id") or "")
+        if not t: continue
+        present.add(t["thread_id"]); prev = (t.get("folders") or {}).get(folder) or {}; cats = list(r.get("categories") or [])
+        t.setdefault("folders", {})[folder] = {"in": True, "flagged": bool(r.get("flagged")), "categories": cats, "seen_at": stamp, "run": run, "first_seen": prev.get("first_seen") or stamp}
+        st["flagged"] += bool(r.get("flagged"))
+        if has_done_category(cats):
+            st["done_rows"] += 1
+            if not has_done_category(prev.get("categories")) or t["status"] in ("NEW", "ASKED"):
+                res = apply_done_category(t, r.get("sent") or ""); st["results"][res] = st["results"].get(res, 0) + 1
+    for t in data["threads"].values():
+        f = (t.get("folders") or {}).get(folder)
+        if f and f.get("in") and t["thread_id"] not in present: f.update({"in": False, "left_at": stamp})
+    data["meta"].setdefault("folder_snapshots", {})[folder] = {"at": stamp, "run": run, "rows": len(rows)}; return st
+
+# ------------------- OWA aria-label parsing (used by run_window.py / extract_bodies.py) -------------------
+def strip_state_prefixes(label: str):
+    flags, rest, ch = [], label.strip(), True
+    while ch and rest:
+        ch = False
+        for p in STATE_PREFIXES:
+            if rest.startswith(p + " ") or rest == p: flags.append(p); rest = rest[len(p):].lstrip(); ch = True; break
+    return flags, rest
+
+def resolve_received(day, tm, asof: datetime) -> str:
+    t = datetime.strptime(tm.strip().upper(), "%I:%M %p")
+    if not day: d = asof.date()
+    elif day.lower() == "yesterday": d = (asof - timedelta(days=1)).date()
+    else: d = (asof - timedelta(days=(asof.weekday() - WEEKDAY[day[:3].lower()]) % 7)).date()
+    return datetime(d.year, d.month, d.day, t.hour, t.minute).strftime("%Y-%m-%d %H:%M:%S")
+
+def split_sender_subject(mid: str):
+    mid = mid.strip()
+    for rx in (EMAIL_SENDER_RE, LAST_FIRST_RE):
+        m = rx.match(mid)
+        if m: return m.group("sender").strip(), m.group("subject").strip()
+    sm = re.search(r"\b(?:RE|FW|Fwd|Fw)\s*:", mid, re.I)
+    if sm and sm.start() > 0: return mid[:sm.start()].strip(), mid[sm.start():].strip()
+    tk = mid.split()
+    if len(tk) >= 3 and tk[0][0].isupper() and tk[1][0].isupper(): return " ".join(tk[:2]), " ".join(tk[2:])
+    p = mid.split(None, 1); return (p[0], p[1]) if len(p) == 2 else ("", mid)
+
+def parse_aria_label(label: str, asof: datetime, folder: str):
+    raw = label.strip()
+    if not raw or (folder == "Sent" and MEETING_RESPONSE_RE.match(raw)): return None
+    flags, rest = strip_state_prefixes(raw); rest = re.sub(r"\s+No items selected\s*$", "", rest, flags=re.I); tm = TIME_TAIL_RE.search(rest)
+    if not tm: return None
+    sender, subject = split_sender_subject(rest[:tm.start()]); from_me = folder == "Sent"
+    if from_me and re.search(BOT_INBOX_REGEX, sender, re.I): return None
+    return {"sender": sender, "to": sender if from_me else "", "subject": subject, "sent": resolve_received(tm.group("day"), tm.group("time"), asof),
+            "conversation_id": None, "message_id": None, "from_me": from_me, "snippet": "", "_flags": flags}
+
+# ------------------------------- priority & classify -------------------------------
 def priority_for_thread(t):
-	E='priority_override';C=load_rules().get(_A9)or{}
-	if t.get(E)in TIER_ORDER:return t[E],'override',bool(t.get(_AA))
-	if t[_A]in(_X,_J):return'P3','status_'+t[_A].lower(),_M
-	F=[A for A in t[_F]if not A.get(_K)]or t[_F];D=t.get(_e)or''
-	if SECURITY_ALERT_P1 and t[_A]==_H and re.search('\\bsecurity alert\\b',D,re.I):return'P1','security_alert_new',_M
-	for A in C.get('rules')or[]:
-		for B in F:
-			for G in{B.get(_N)or'',B.get(_x)or''}:
-				if rule_matches(A,G,B.get(_L)or D):return A['tier'],A.get('name',''),bool(A.get(_AA))
-	return C.get('default_tier','P2'),'default',_M
-def last_sent(t):return max((A.get(_G)or''for A in t[_F]),default='')
-def latest_inbound_sender(t):A=[A for A in t[_F]if not A.get(_K)];return max(A,key=lambda m:m.get(_G)or'').get(_N)or'(unknown)'if A else'(no inbound)'
-def subj_of(t):return CLINICAL_REDACTION if priority_for_thread(t)[2]else t.get(_e)or t.get(_t)or''
-def in_window(sent,since,until):B=until;C=since;A=parse_sent_dt(sent or'');return A is not _C and(C is _C or A>=C)and(B is _C or A<=B)
-def stale(t,now,days,kind):
-	if kind==_AB:A=parse_sent_dt(t.get('waiting_since')or'')or parse_sent_dt(last_sent(t))
-	else:A=(parse_sent_dt(t.get(_i)or'')if t[_A]==_P else _C)or parse_sent_dt(last_sent(t))
-	B=[parse_sent_dt(A.get(_G)or'')for A in t[_F]if not A.get(_K)];B=[A for A in B if A]
-	if kind==_AB and B and A and max(B)>A:return _M
-	return bool(A and now-A>=timedelta(days=days))
-def cmd_classify(a):
-	H=load_ledger();I,J=parse_window_arg(a.since),parse_window_arg(a.until,end=_E);K={A.upper()for A in(a.skip_category or[])+list(load_rules().get('skip_categories')or[])};B=[A for A in H[_D].values()if(A.get(_m)or'').upper()not in K and(a.source=='all'or thread_source(A)==a.source)];E=lambda t:[A for A in t[_F]if in_window(A.get(_G),I,J)];D=bool(I or J);L=lambda t:TIER_ORDER[priority_for_thread(t)[0]];F=sorted(sorted([A for A in B if A[_A]==_H and(not D or E(A))],key=last_sent,reverse=_E),key=L);M=[A for A in B if E(A)]if D else B;N=lambda s:sum(A[_A]==s for A in M);O=sorted(sorted([A for A in B if A[_A]==_P],key=lambda t:t.get(_i)or''),key=L)
-	if a.mark_surfaced:
-		def V(d):
-			for B in F:
-				A=d[_D][B[_B]];C,D,E=priority_for_thread(B);A.setdefault(_AQ,now_stamp());A[_A9],A['priority_rule']=C,D
-				if E:A[_AA]=_E
-		update_ledger(V)
-	W=(load_rules().get(_A9)or{}).get('tiers')or{'P1':'Do today','P2':'This week','P3':'Batch/delegate'};print(f"[scope: {f"window {a.since}..{a.until or chr(110)+chr(111)+chr(119)}"if D else"whole ledger"}]  [skipped categories: {",".join(sorted(K))or"-"}]\nNEW ({len(F)}):");P=_C
-	for A in F:
-		C=priority_for_thread(A)[0]
-		if C!=P:P=C;print(f"  [{C} {W.get(C,"")}]")
-		X=f" [reopened: {A["reopen_note"]}]"if A.get(_AL)and not priority_for_thread(A)[2]else'';print(f"- {C} | {A[_B]} | {last_sent(A)} | {latest_inbound_sender(A)} | {subj_of(A)}{X}")
-	print(f"\nFYI ({N(_X)}) / IGNORE ({N(_J)}): collapsed")
-	if D:Q=[A for A in M if A[_A]==_O and A.get(_s)==_A1 and any(A.get(_K)for A in E(A))];print(f"\nclosed by your replies ({len(Q)}):");[print(f"- {A[_B]} | {last_sent(A)} | {A.get(_e)}")for A in Q]
-	if a.mode in(_AC,_AD):
-		print(f"\nstill awaiting your answer ({len(O)}):")
-		for A in O:G=''if priority_for_thread(A)[2]else A.get(_A5)or'';print(f"- {priority_for_thread(A)[0]} | {A[_B]} | asked_at={A.get(_i)} | {subj_of(A)}"+(f" | Q: {G}"if G else'')+(f" | options: {A[_A6]}"if A.get(_A6)and G else''))
-	if a.mode==_AD:R=datetime.now();S=[A for A in B if A[_A]in(_H,_P)and stale(A,R,3,'age')];T=[A for A in B if A[_A]==_Q and stale(A,R,7,_AB)];print(f"\naging NEW/ASKED 3+ days ({len(S)}):");[print(f"- {priority_for_thread(A)[0]} | {A[_B]} | {A[_A]} | {last_sent(A)} | {subj_of(A)}")for A in S];print(f"\nwaiting 7+ days, nudge? ({len(T)}):");[print(f"- {A[_B]} | {subj_of(A)}")for A in T]
-	U=sorted([A for A in B if((A.get(_c)or{}).get(FOCUS_FOLDER)or{}).get(_z)and not has_done_category(A[_c][FOCUS_FOLDER].get(_y))and A[_A]not in(_O,_J,_X)],key=last_sent,reverse=_E);Y=(H[_h].get(_AP)or{}).get(FOCUS_FOLDER)or{};print(f"\nFocus folder - open, no done category ({len(U)}; snapshot {Y.get("at","never")}):")
-	for A in U:Z=A[_c][FOCUS_FOLDER];print(f"- {priority_for_thread(A)[0]} | {A[_B]} | {A[_A]} | {_g if Z.get(_g)else"unflagged"} | {subj_of(A)}")
-	return 0
-def cmd_ingest(a):
-	B='folder_snapshot';C,D=parse_ingest(Path(a.file),a.format);F=sorted({A.get(B)for A in C if isinstance(A,dict)and A.get(B)})
-	def A(d):
-		G=D
-		if F:H={A.get(_I)for A in C if A.get(B)and thread_by_convid(d,A.get(_I)or'')};G=[A for A in D if A.get(_I)not in H]
-		A=ingest_messages(d,G,a.run,a.auto_ignore_newsletters);d[_h]['last_ingest_run']=a.run;d[_h]['last_ingest_stats']=A
-		for E in F:print(f"folder snapshot {E}:",apply_folder_snapshot(d,E,[A for A in C if A.get(B)==E],a.run))
-		print(f"ingest ok: run={a.run!r} messages={len(D)} added={A[_AO]} dups={A[_AN]} new_threads={A[_AM]} reopened={A["reopened"]} total_threads={len(d[_D])}")
-	update_ledger(A);return 0
-def find_thread(d,tid):
-	A=tid
-	if A not in d[_D]:raise SystemExit(f"unknown thread {A}")
-	return d[_D][A]
-def cmd_set_status(a):
-	A=a.status.upper()
-	if A not in STATUSES:raise SystemExit(f"status must be one of {STATUSES}")
-	if A==_O and(a.reason or _u)not in DONE_REASONS:raise SystemExit(f"DONE reason must be one of {DONE_REASONS}")
-	def B(d):
-		C=find_thread(d,a.thread_id);B={_d:f"{C[_B]}/{next_decision_letter(C)}",_A:A,_j:now_stamp(),_U:a.source or'triage bot','notes':a.note or''}
-		if A==_P:B.update(asked_at=a.asked_at or now_stamp()[:10],question=a.question or'',options=a.options or'')
-		if A==_V:B.update(decision=a.decision or'',decided_by=a.by or _k)
-		if A==_W:B.update(owner=a.owner or'',action=a.action or'')
-		if A==_Q:B.update(waiting_on=a.waiting_on or'',recheck_date=a.recheck or'')
-		if A==_O:B[_s]=a.reason or _u
-		if A==_J:B[_l]=a.rule or'manual'
-		C.setdefault(_T,[]).append(B);recompute_thread_status(C);C[_A]=A;C.update({A:B for(A,B)in B.items()if A!=_d});print(f"set-status ok: {C[_B]} -> {A} ({B[_d]})")
-	update_ledger(B);return 0
-def cmd_report(a):
-	A=load_ledger()
-	if a.thread:print(json.dumps(find_thread(A,a.thread),indent=2,ensure_ascii=_M));return 0
-	B={};[B.__setitem__(A.get(_A,'?'),B.get(A.get(_A,'?'),0)+1)for A in A[_D].values()];print(f"threads={len(A[_D])} messages_indexed={len(A[_o])}\nstatus: "+', '.join(f"{A}={B[A]}"for A in STATUSES if B.get(A)))
-	for D in(_P,_Q,_W,_V):
-		C=sorted((A for A in A[_D].values()if A[_A]==D),key=lambda t:t[_B])
-		if C:print(f"\n{D} ({len(C)}):");[print(f"- {A[_B]} | {A.get(_e)} | {A.get(_q)or A.get(_w)or A.get(_A5)or""}")for A in C]
-	return 0
-def cmd_record_run(a):update_ledger(lambda d:d['runs'].append({'run':a.run,'window_start':a.since,_A0:a.until,'mode':a.mode,'success':not a.failed,'recorded_at':now_stamp(),'note':a.note,_c:[A.strip()for A in a.folders.split(',')if A.strip()]}));print(f"record-run ok: {a.run} {a.since}..{a.until} success={not a.failed}");return 0
-def cmd_last_run(a):
-	A=[A for A in load_ledger().get('runs')or[]if A.get('success')and A.get(_A0)and(not a.folder or a.folder in(A.get(_c)or['inbox',_G]))]
-	if not A:print('no successful run recorded'+(f" covering {a.folder}"if a.folder else''));return 1
-	B=max(A,key=lambda r:parse_window_arg(r[_A0]));print((parse_window_arg(B[_A0])-timedelta(hours=a.overlap_hours)).strftime(_AG)if a.next_since else json.dumps(B));return 0
-def cmd_baseline(a):
-	D=parse_window_arg(a.before);B=[]
-	def A(d):
-		for A in d[_D].values():
-			E=A.get(_AQ)or A.get(_i)or any(A.get(_A)in(_P,_V,_W,_Q)for A in A.get(_T)or[]);C=parse_sent_dt(last_sent(A))
-			if A[_A]==_H and not E and C and C<D:add_done(A,_AE,'baseline',a.note);B.append(A[_B])
-	update_ledger(A);print(f"baseline ok: closed {len(B)} NEW threads older than {a.before}: {_Y.join(B)}");return 0
-SHEET_COLS=[_B,_A,_e,_t,_a,_AK,_i,_q,_r,_j,_U,_w,_AJ,_s,_l,_k,'action',_AR,_AS,_A7,_A8]
-def cmd_export_sheet(a):
-	B=csv.writer(sys.stdout,delimiter='\t',lineterminator='\n');B.writerow(SHEET_COLS)
-	for A in sorted(load_ledger()[_D].values(),key=lambda t:t[_B]):A={**A,_a:'; '.join(A.get(_a)or[]),_AR:len(A[_F]),_AS:last_sent(A)};B.writerow([''if A.get(B)is _C else A.get(B)for B in SHEET_COLS])
-	return 0
+    """(tier, rule_name, clinical). t['priority_override'] wins; FYI/IGNORE = P3; first matching rules.json priority rule wins."""
+    pr = load_rules().get("priority") or {}
+    if t.get("priority_override") in TIER_ORDER: return t["priority_override"], "override", bool(t.get("clinical"))
+    if t["status"] in ("FYI", "IGNORE"): return "P3", "status_" + t["status"].lower(), False
+    msgs = [m for m in t["messages"] if not m.get("from_me")] or t["messages"]; subj = t.get("display_subject") or ""
+    if SECURITY_ALERT_P1 and t["status"] == "NEW" and re.search(r"\bsecurity alert\b", subj, re.I): return "P1", "security_alert_new", False
+    for rule in pr.get("rules") or []:
+        for m in msgs:
+            for snd in {m.get("sender") or "", m.get("sender_email") or ""}:
+                if rule_matches(rule, snd, m.get("subject") or subj): return rule["tier"], rule.get("name", ""), bool(rule.get("clinical"))
+    return pr.get("default_tier", "P2"), "default", False
+
+def last_sent(t) -> str: return max((m.get("sent") or "" for m in t["messages"]), default="")
+def latest_inbound_sender(t) -> str:
+    inb = [m for m in t["messages"] if not m.get("from_me")]
+    return (max(inb, key=lambda m: m.get("sent") or "").get("sender") or "(unknown)") if inb else "(no inbound)"
+def subj_of(t) -> str: return CLINICAL_REDACTION if priority_for_thread(t)[2] else (t.get("display_subject") or t.get("norm_subject") or "")
+
+def in_window(sent, since, until) -> bool:
+    d = parse_sent_dt(sent or ""); return d is not None and (since is None or d >= since) and (until is None or d <= until)
+
+def stale(t, now, days, kind):
+    if kind == "waiting":
+        ref = parse_sent_dt(t.get("waiting_since") or "") or parse_sent_dt(last_sent(t))
+    else:
+        ref = (parse_sent_dt(t.get("asked_at") or "") if t["status"] == "ASKED" else None) or parse_sent_dt(last_sent(t))
+    ins = [parse_sent_dt(m.get("sent") or "") for m in t["messages"] if not m.get("from_me")]; ins = [x for x in ins if x]
+    if kind == "waiting" and ins and ref and max(ins) > ref: return False
+    return bool(ref and now - ref >= timedelta(days=days))
+
+def cmd_classify(a) -> int:
+    data = load_ledger(); since, until = parse_window_arg(a.since), parse_window_arg(a.until, end=True)
+    skip = {c.upper() for c in (a.skip_category or []) + list(load_rules().get("skip_categories") or [])}
+    act = [t for t in data["threads"].values() if (t.get("category") or "").upper() not in skip and (a.source == "all" or thread_source(t) == a.source)]
+    win = lambda t: [m for m in t["messages"] if in_window(m.get("sent"), since, until)]; windowed = bool(since or until)
+    key = lambda t: TIER_ORDER[priority_for_thread(t)[0]]
+    new = sorted(sorted([t for t in act if t["status"] == "NEW" and (not windowed or win(t))], key=last_sent, reverse=True), key=key)
+    inw = [t for t in act if win(t)] if windowed else act
+    cnt = lambda s: sum(t["status"] == s for t in inw)
+    asked = sorted(sorted([t for t in act if t["status"] == "ASKED"], key=lambda t: t.get("asked_at") or ""), key=key)
+    if a.mark_surfaced:
+        def mut(d):
+            for t in new:
+                x = d["threads"][t["thread_id"]]; tier, rn, clin = priority_for_thread(t); x.setdefault("surfaced_at", now_stamp()); x["priority"], x["priority_rule"] = tier, rn
+                if clin: x["clinical"] = True
+        update_ledger(mut)
+    tiers = (load_rules().get("priority") or {}).get("tiers") or {"P1": "Do today", "P2": "This week", "P3": "Batch/delegate"}
+    print(f"[scope: {f'window {a.since}..{a.until or chr(110)+chr(111)+chr(119)}' if windowed else 'whole ledger'}]  [skipped categories: {','.join(sorted(skip)) or '-'}]\nNEW ({len(new)}):")
+    cur = None
+    for t in new:
+        tier = priority_for_thread(t)[0]
+        if tier != cur: cur = tier; print(f"  [{tier} {tiers.get(tier, '')}]")
+        note = f" [reopened: {t['reopen_note']}]" if t.get("reopened_from") and not priority_for_thread(t)[2] else ""
+        print(f"- {tier} | {t['thread_id']} | {last_sent(t)} | {latest_inbound_sender(t)} | {subj_of(t)}{note}")
+    print(f"\nFYI ({cnt('FYI')}) / IGNORE ({cnt('IGNORE')}): collapsed")
+    if windowed:
+        cl = [t for t in inw if t["status"] == "DONE" and t.get("done_reason") == "replied" and any(m.get("from_me") for m in win(t))]
+        print(f"\nclosed by your replies ({len(cl)}):"); [print(f"- {t['thread_id']} | {last_sent(t)} | {t.get('display_subject')}") for t in cl]
+    if a.mode in ("morning", "weekly"):   # ASKED items re-surface in morning/weekly only, never evening
+        print(f"\nstill awaiting your answer ({len(asked)}):")
+        for t in asked:
+            q = "" if priority_for_thread(t)[2] else t.get("question") or ""
+            print(f"- {priority_for_thread(t)[0]} | {t['thread_id']} | asked_at={t.get('asked_at')} | {subj_of(t)}" + (f" | Q: {q}" if q else "") + (f" | options: {t['options']}" if t.get("options") and q else ""))
+    if a.mode == "weekly":
+        now = datetime.now(); ag = [t for t in act if t["status"] in ("NEW", "ASKED") and stale(t, now, 3, "age")]; ws = [t for t in act if t["status"] == "WAITING" and stale(t, now, 7, "waiting")]
+        print(f"\naging NEW/ASKED 3+ days ({len(ag)}):"); [print(f"- {priority_for_thread(t)[0]} | {t['thread_id']} | {t['status']} | {last_sent(t)} | {subj_of(t)}") for t in ag]
+        print(f"\nwaiting 7+ days, nudge? ({len(ws)}):"); [print(f"- {t['thread_id']} | {subj_of(t)}") for t in ws]
+    fo = sorted([t for t in act if ((t.get("folders") or {}).get(FOCUS_FOLDER) or {}).get("in") and not has_done_category(t["folders"][FOCUS_FOLDER].get("categories")) and t["status"] not in ("DONE", "IGNORE", "FYI")], key=last_sent, reverse=True)
+    snap = (data["meta"].get("folder_snapshots") or {}).get(FOCUS_FOLDER) or {}
+    print(f"\nFocus folder - open, no done category ({len(fo)}; snapshot {snap.get('at', 'never')}):")
+    for t in fo: f = t["folders"][FOCUS_FOLDER]; print(f"- {priority_for_thread(t)[0]} | {t['thread_id']} | {t['status']} | {'flagged' if f.get('flagged') else 'unflagged'} | {subj_of(t)}")
+    return 0
+
+# --------------------------------- commands ---------------------------------
+def cmd_ingest(a) -> int:
+    raw, msgs = parse_ingest(Path(a.file), a.format); snap = sorted({r.get("folder_snapshot") for r in raw if isinstance(r, dict) and r.get("folder_snapshot")})
+    def mut(d):
+        m2 = msgs
+        if snap:  # snapshot rows are list-only (no To/body): only seed threads for unknown conversations, never touch known ones
+            known = {r.get("conversation_id") for r in raw if r.get("folder_snapshot") and thread_by_convid(d, r.get("conversation_id") or "")}
+            m2 = [m for m in msgs if m.get("conversation_id") not in known]
+        st = ingest_messages(d, m2, a.run, a.auto_ignore_newsletters); d["meta"]["last_ingest_run"] = a.run; d["meta"]["last_ingest_stats"] = st
+        for f in snap: print(f"folder snapshot {f}:", apply_folder_snapshot(d, f, [r for r in raw if r.get("folder_snapshot") == f], a.run))
+        print(f"ingest ok: run={a.run!r} messages={len(msgs)} added={st['added_messages']} dups={st['dup_messages']} new_threads={st['new_threads']} reopened={st['reopened']} total_threads={len(d['threads'])}")
+    update_ledger(mut); return 0
+
+def find_thread(d, tid):
+    if tid not in d["threads"]: raise SystemExit(f"unknown thread {tid}")
+    return d["threads"][tid]
+
+def cmd_set_status(a) -> int:
+    s = a.status.upper()
+    if s not in STATUSES: raise SystemExit(f"status must be one of {STATUSES}")
+    if s == "DONE" and (a.reason or "no_action") not in DONE_REASONS: raise SystemExit(f"DONE reason must be one of {DONE_REASONS}")
+    def mut(d):
+        th = find_thread(d, a.thread_id); it = {"item_id": f"{th['thread_id']}/{next_decision_letter(th)}", "status": s, "decided_at": now_stamp(), "source": a.source or "triage bot", "notes": a.note or ""}
+        if s == "ASKED": it.update(asked_at=a.asked_at or now_stamp()[:10], question=a.question or "", options=a.options or "")
+        if s == "DECIDED": it.update(decision=a.decision or "", decided_by=a.by or "owner")
+        if s == "ACTING": it.update(owner=a.owner or "", action=a.action or "")
+        if s == "WAITING": it.update(waiting_on=a.waiting_on or "", recheck_date=a.recheck or "")
+        if s == "DONE": it["done_reason"] = a.reason or "no_action"
+        if s == "IGNORE": it["ignore_rule"] = a.rule or "manual"
+        th.setdefault("decisions", []).append(it); recompute_thread_status(th); th["status"] = s
+        th.update({k: v for k, v in it.items() if k != "item_id"}); print(f"set-status ok: {th['thread_id']} -> {s} ({it['item_id']})")
+    update_ledger(mut); return 0
+
+def cmd_report(a) -> int:
+    d = load_ledger()
+    if a.thread: print(json.dumps(find_thread(d, a.thread), indent=2, ensure_ascii=False)); return 0
+    c = {}; [c.__setitem__(t.get("status", "?"), c.get(t.get("status", "?"), 0) + 1) for t in d["threads"].values()]
+    print(f"threads={len(d['threads'])} messages_indexed={len(d['message_index'])}\nstatus: " + ", ".join(f"{k}={c[k]}" for k in STATUSES if c.get(k)))
+    for s in ("ASKED", "WAITING", "ACTING", "DECIDED"):
+        rows = sorted((t for t in d["threads"].values() if t["status"] == s), key=lambda t: t["thread_id"])
+        if rows: print(f"\n{s} ({len(rows)}):"); [print(f"- {t['thread_id']} | {t.get('display_subject')} | {t.get('decision') or t.get('waiting_on') or t.get('question') or ''}") for t in rows]
+    return 0
+
+def cmd_record_run(a) -> int:
+    update_ledger(lambda d: d["runs"].append({"run": a.run, "window_start": a.since, "window_end": a.until, "mode": a.mode, "success": not a.failed,
+                                              "recorded_at": now_stamp(), "note": a.note, "folders": [f.strip() for f in a.folders.split(",") if f.strip()]}))
+    print(f"record-run ok: {a.run} {a.since}..{a.until} success={not a.failed}"); return 0
+
+def cmd_last_run(a) -> int:
+    ok = [r for r in load_ledger().get("runs") or [] if r.get("success") and r.get("window_end") and (not a.folder or a.folder in (r.get("folders") or ["inbox", "sent"]))]
+    if not ok: print("no successful run recorded" + (f" covering {a.folder}" if a.folder else "")); return 1
+    last = max(ok, key=lambda r: parse_window_arg(r["window_end"]))
+    print((parse_window_arg(last["window_end"]) - timedelta(hours=a.overlap_hours)).strftime("%Y-%m-%dT%H:%M") if a.next_since else json.dumps(last)); return 0
+
+def cmd_baseline(a) -> int:
+    """First-run helper: close never-surfaced NEW threads older than --before as DONE(baseline_reviewed). Needs owner OK first."""
+    before = parse_window_arg(a.before); ids = []
+    def mut(d):
+        for t in d["threads"].values():
+            seen = t.get("surfaced_at") or t.get("asked_at") or any(x.get("status") in ("ASKED", "DECIDED", "ACTING", "WAITING") for x in t.get("decisions") or [])
+            ls = parse_sent_dt(last_sent(t))
+            if t["status"] == "NEW" and not seen and ls and ls < before:
+                add_done(t, "baseline_reviewed", "baseline", a.note); ids.append(t["thread_id"])
+    update_ledger(mut); print(f"baseline ok: closed {len(ids)} NEW threads older than {a.before}: {' '.join(ids)}"); return 0
+
+SHEET_COLS = ["thread_id", "status", "display_subject", "norm_subject", "participants", "parent_thread_id", "asked_at", "decision", "decided_by",
+              "decided_at", "source", "waiting_on", "recheck_date", "done_reason", "ignore_rule", "owner", "action", "message_count", "last_sent",
+              "first_seen_run", "last_updated"]
+
+def cmd_export_sheet(a) -> int:
+    """TSV (header + one row per thread) on stdout, for overwriting the 'Ledger' tab of a Google Sheet mirror."""
+    w = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n"); w.writerow(SHEET_COLS)
+    for t in sorted(load_ledger()["threads"].values(), key=lambda t: t["thread_id"]):
+        t = {**t, "participants": "; ".join(t.get("participants") or []), "message_count": len(t["messages"]), "last_sent": last_sent(t)}
+        w.writerow([("" if t.get(c) is None else t.get(c)) for c in SHEET_COLS])
+    return 0
+
 def build_parser():
-	J='--source';I='--until';H='--since';G='--mode';F='--run';D='--note';C='store_true';E=argparse.ArgumentParser(description='Email ledger (thread status)');K=E.add_subparsers(dest='cmd',required=_E)
-	def B(name,fn,h,*C):
-		A=K.add_parser(name,help=h);A.set_defaults(func=fn)
-		for(B,D)in C:A.add_argument(*(B if isinstance(B,tuple)else(B,)),**D)
-		return A
-	A=lambda*A,**B:(A,B);B('ingest',cmd_ingest,'Ingest JSON/TSV rows from the extractor',A(F,required=_E),A('--file',required=_E),A('--format',choices=['auto','json','tsv'],default='auto'),A('--auto-ignore-newsletters',action=C));B('classify',cmd_classify,'What to surface',A(G,choices=[_AC,'evening',_AD],default=_AC),A(H,default=''),A(I,default=''),A('--mark-surfaced',action=C),A('--skip-category',action='append',default=[]),A(J,choices=['all',_S,_A4],default='all'));B('record-run',cmd_record_run,'Record a triage window',A(F,required=_E),A(H,required=_E),A(I,required=_E),A(G,default=''),A(D,default=''),A('--failed',action=C),A('--folders',default='inbox,sent'));B('last-run',cmd_last_run,'Last successful run (--next-since = window_end - overlap)',A('--next-since',action=C),A('--overlap-hours',type=float,default=2.),A('--folder',default=''));B('set-status',cmd_set_status,'Set status / add decision item',A(_B),A(_A),A('--reason'),A('--rule'),A(D,default=''),A(J,default=''),A('--question',default=''),A('--options',default=''),A('--asked-at',default=''),A('--decision',default=''),A('--by',default=''),A('--owner',default=''),A('--action',default=''),A('--waiting-on',default=''),A('--recheck',default=''));B('report',cmd_report,'Summary or one thread as JSON',A('--thread',default=''));B('baseline',cmd_baseline,'Close old never-surfaced NEW threads (needs owner OK)',A('--before',required=_E),A(D,default='baseline reviewed with owner OK'));B('export-sheet-values',cmd_export_sheet,'TSV of all threads for the Sheet mirror');return E
-def main(argv=_C):A=build_parser().parse_args(argv);return A.func(A)
-if __name__=='__main__':sys.exit(main())
+    p = argparse.ArgumentParser(description="Email ledger (thread status)"); sub = p.add_subparsers(dest="cmd", required=True)
+    def add(name, fn, h, *args):
+        sp = sub.add_parser(name, help=h); sp.set_defaults(func=fn)
+        for flags, kw in args: sp.add_argument(*flags if isinstance(flags, tuple) else (flags,), **kw)
+        return sp
+    S = lambda *f, **kw: (f, kw)
+    add("ingest", cmd_ingest, "Ingest JSON/TSV rows from the extractor", S("--run", required=True), S("--file", required=True),
+        S("--format", choices=["auto", "json", "tsv"], default="auto"), S("--auto-ignore-newsletters", action="store_true"))
+    add("classify", cmd_classify, "What to surface", S("--mode", choices=["morning", "evening", "weekly"], default="morning"), S("--since", default=""), S("--until", default=""),
+        S("--mark-surfaced", action="store_true"), S("--skip-category", action="append", default=[]), S("--source", choices=["all", "outlook", "gmail"], default="all"))
+    add("record-run", cmd_record_run, "Record a triage window", S("--run", required=True), S("--since", required=True), S("--until", required=True), S("--mode", default=""),
+        S("--note", default=""), S("--failed", action="store_true"), S("--folders", default="inbox,sent"))
+    add("last-run", cmd_last_run, "Last successful run (--next-since = window_end - overlap)", S("--next-since", action="store_true"), S("--overlap-hours", type=float, default=2.0), S("--folder", default=""))
+    add("set-status", cmd_set_status, "Set status / add decision item", S("thread_id"), S("status"), S("--reason"), S("--rule"), S("--note", default=""), S("--source", default=""),
+        S("--question", default=""), S("--options", default=""), S("--asked-at", default=""), S("--decision", default=""), S("--by", default=""), S("--owner", default=""),
+        S("--action", default=""), S("--waiting-on", default=""), S("--recheck", default=""))
+    add("report", cmd_report, "Summary or one thread as JSON", S("--thread", default=""))
+    add("baseline", cmd_baseline, "Close old never-surfaced NEW threads (needs owner OK)", S("--before", required=True), S("--note", default="baseline reviewed with owner OK"))
+    add("export-sheet-values", cmd_export_sheet, "TSV of all threads for the Sheet mirror")
+    return p
+
+def main(argv=None) -> int:
+    a = build_parser().parse_args(argv); return a.func(a)
+
+if __name__ == "__main__":
+    sys.exit(main())
 ```
+
+### `rules.example.json`
+```json
+{
+  "version": 1,
+  "_doc": "Copy to ~/email-ledger/rules.json. Patterns are case-insensitive regexes. A rule matches on sender_domains / sender_patterns / subject_patterns (OR; set require_all:true for AND). keep_new beats ignore/fyi.",
+  "question_subject_patterns": ["\\?", "\\baction required\\b", "\\bdeadline\\b", "\\brsvp\\b"],
+  "skip_categories": [],
+  "keep_new": [
+    {"name": "vendor_quote_reply", "sender_domains": ["vendor.example.com"], "subject_patterns": ["\\bquote\\b"], "require_all": true}
+  ],
+  "ignore": [
+    {"name": "revised_schedule", "subject_patterns": ["\\brevised\\s+schedule\\b"]},
+    {"name": "marketing_senders", "sender_domains": ["promo.example.com", "news.example.org"]}
+  ],
+  "fyi": [
+    {"name": "department_seminars", "sender_patterns": ["seminars@dept\\.example\\.edu"], "subject_patterns": ["\\bseminar\\b", "\\bgrand rounds\\b"]}
+  ],
+  "priority": {
+    "_doc": "First matching rule wins (P1 before P2 before P3). Unmatched NEW/ASKED = default_tier. FYI/IGNORE = P3. clinical:true redacts the subject in reports (use for patient/customer-sensitive mail).",
+    "default_tier": "P2",
+    "tiers": {"P1": "Do today", "P2": "This week", "P3": "Batch/delegate"},
+    "rules": [
+      {"tier": "P1", "name": "sensitive_directed", "clinical": true, "sender_patterns": ["nurse\\.name@example\\.org"], "subject_patterns": ["\\bpatient\\b", "\\blab results?\\b"]},
+      {"tier": "P1", "name": "hard_deadlines", "subject_patterns": ["\\bdue (today|tomorrow)\\b", "\\bsubmission deadline\\b", "\\bballot\\b", "\\bcompliance\\b"]},
+      {"tier": "P1", "name": "leadership_and_vips", "sender_patterns": ["boss\\.name@example\\.edu", "\\bchair\\b"]},
+      {"tier": "P2", "name": "scheduling", "subject_patterns": ["\\bmeeting\\b", "\\binvit(e|ation)\\b", "\\bquote\\b"]},
+      {"tier": "P3", "name": "announcements", "subject_patterns": ["\\bannouncement\\b", "\\bnewsletter\\b", "\\bFYI\\b"]}
+    ]
+  }
+}
+```
+
 ### `ledger_mirror_values.py`
 ```python
 #!/usr/bin/env python3
-import csv,io,json,os,subprocess,sys
+"""Print the ledger as a Sheets-ready JSON payload: {"spreadsheetId","range","values"} (header row + one row per thread).
+The agent then calls its Google Sheets connector: clear_range on the 'Ledger' tab, then write_range at Ledger!A1 with 'values'.
+This script makes no network calls. Metadata only (no bodies). Keep the Sheet private to the owner."""
+import csv, io, json, os, subprocess, sys
+
 # ============================== CONFIG ==============================
 SHEET_ID = "YOUR_SHEET_ID"      # CHANGE ME: the Google Sheet id (the long string in its URL)
 TAB = "Ledger"                  # CHANGE ME if you name the tab differently
 LEDGER_CORE = os.path.expanduser("~/email-ledger/ledger_core.py")   # CHANGE ME
 # =====================================================================
-tsv=subprocess.run([sys.executable,LEDGER_CORE,'export-sheet-values'],capture_output=True,text=True,check=True).stdout
-rows=list(csv.reader(io.StringIO(tsv),delimiter='\t'))
-print(json.dumps({'spreadsheetId':SHEET_ID,'range':f"{TAB}!A1",'clear_range':f"{TAB}!A:U",'rows':len(rows)-1,'values':rows}))
+tsv = subprocess.run([sys.executable, LEDGER_CORE, "export-sheet-values"], capture_output=True, text=True, check=True).stdout
+rows = list(csv.reader(io.StringIO(tsv), delimiter="\t"))
+print(json.dumps({"spreadsheetId": SHEET_ID, "range": f"{TAB}!A1", "clear_range": f"{TAB}!A:U", "rows": len(rows) - 1, "values": rows}))
+```
+
+### `ingest.example.json`
+```json
+[
+  {"sender": "Alex Rivera <alex@example.org>", "to": "you@example.edu; sam@example.org", "subject": "Budget form due Friday?",
+   "sent": "2026-11-03 13:18:00", "conversation_id": "", "message_id": "", "from_me": false,
+   "snippet": "Could you confirm by end of day Thursday?"}
+]
+```
+
+
+---
+
+# Part 2: Activity log
+
+# Shared activity log and Drive filing
+
+**What it does / why it's token-efficient:** every assistant appends one short row per meaningful action (what, who, where the output lives) to a Google Sheet plus a local backup file, so any assistant can check "what was already done" with one cheap lookup instead of re-deriving it from chat history.
+
+> **Starting code, not a finished product.** Save it on **your own computer**, run it yourself, and revise it.
+
+**Save to:** `~/activity-log/activity_log.py` (log file `~/activity-log/activity-log.jsonl`).
+
+## Where things are (set these up once)
+- A Drive folder (id in `DRIVE_ROOT_FOLDER_ID`) with sub-folders: `00_Index` (the log Sheet), `Projects/<project>` (finished or reviewable artifacts), `Bots/<assistant name>` (scratch and hand-off notes), `_Inbox` (unfiled), `_Archive` (superseded versions). Keep ids in one small JSON file; never guess an id.
+- A Google Sheet whose first tab is named `Log` with this header in A1:M1: `entry_id, timestamp, bot, action, project, summary, artifact_title, artifact_link, other_location, status, needs_owner, related_entry, notes`. Put its id in `SHEET_ID`.
+- Connectors: Google Drive (create/upload/move/search) and Google Sheets (append rows). Drive cannot edit an existing file's contents, so always append to the log through Sheets.
+
+## Filing an artifact
+1. Pick the project folder (else `_Inbox`). Name the file `YYYY-MM-DD_<project>_<what>_v<N>.<ext>`; include `DRAFT` if it waits on the owner.
+2. Upload with the Drive create-file tool and the folder as parent. Keep the original format when needed (e.g. .docx for a form upload).
+3. Never overwrite or trash: upload the next version and move the old one to `_Archive`.
+
+## Logging (after you create or revise an artifact, draft an email/message, hand off work, need or record a decision, or confirm something the owner submitted; not for reads, searches or failed attempts)
+```bash
+python3 activity_log.py add --bot cos --action drafted-email --project "Grant X" --summary "Drafted reply to ..." \
+    --other-location "Outlook Drafts" --status "awaiting owner" --needs-owner Y        # writes a JSONL line, synced:false
+python3 activity_log.py pending        # JSON with "values" (rows of 13 columns) ready for the Sheets append tool, range Log!A:M
+# append 'values' with the Sheets connector's append-values tool (spreadsheetId = SHEET_ID, range Log!A:M), then:
+python3 activity_log.py mark-synced <entry_id> [<entry_id> ...]
+```
+- `action`: created, revised, filed, drafted-email, handoff, decision-needed, decision-made, submitted-by-owner, note. `status`: draft, awaiting owner, submitted, done, superseded. `summary`: one plain sentence.
+- Rows are only ever added. To correct one, add a new row with `--related-entry`.
+- If the Sheet append fails, the line stays `synced:false`; tell the owner (or the coordinating assistant), and re-run `pending` later: it backfills automatically.
+
+## Guardrails
+No patient/customer-identifiable data and no passwords, tokens or MFA codes in Drive or the log. Filing a file or writing a row is never permission to send, submit or share; drafts-only rules still apply. Do not share Drive files unless the owner explicitly asks.
+
+## Code
+### `activity_log.py`
+```python
+#!/usr/bin/env python3
+"""Append-only activity log: local JSONL backup + rows ready to append to a Google Sheet (range Log!A:M).
+  add --bot cos --action created --summary "..." [--project P --artifact-title T --artifact-link URL --other-location L
+      --status draft --needs-owner N --related-entry ID --notes N]   -> writes a JSONL line (synced:false), prints the row
+  pending            -> prints {"values": [[13 cols], ...], "entry_ids": [...]}: pass 'values' to your Sheets connector's append call
+  mark-synced ID...  -> sets synced:true for those entry ids after the Sheets append succeeded
+The script never talks to Google. The agent does the append through the Sheets connector, then runs mark-synced."""
+import argparse, fcntl, json, os, sys
+from datetime import datetime
+
+# ============================== CONFIG ==============================
+LOG_PATH = os.path.expanduser("~/activity-log/activity-log.jsonl")   # CHANGE ME
+SHEET_ID = "YOUR_LOG_SHEET_ID"        # CHANGE ME: shown in 'pending' output as a reminder; the agent passes it to the Sheets tool
+SHEET_RANGE = "Log!A:M"               # CHANGE ME if you rename the tab
+DRIVE_ROOT_FOLDER_ID = "YOUR_DRIVE_FOLDER_ID"   # CHANGE ME: shared folder that holds the Sheet and filed artifacts
+# =====================================================================
+COLS = ["entry_id", "timestamp_ct", "bot", "action", "project", "summary", "artifact_title", "artifact_link",
+        "other_location", "status", "needs_owner", "related_entry", "notes"]
+ACTIONS = {"created", "revised", "filed", "drafted-email", "handoff", "decision-needed", "decision-made", "submitted-by-owner", "note"}
+
+def read():
+    if not os.path.exists(LOG_PATH): return []
+    return [json.loads(l) for l in open(LOG_PATH) if l.strip()]
+
+def write(rows):
+    tmp = LOG_PATH + ".tmp"
+    with open(tmp, "w") as f: f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+    os.replace(tmp, LOG_PATH)
+
+def locked(fn):
+    os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+    with open(LOG_PATH + ".lock", "a+") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX); return fn()
+
+def cmd_add(a):
+    if a.action not in ACTIONS: sys.exit(f"action must be one of {sorted(ACTIONS)}")
+    now = datetime.now().astimezone()
+    def go():
+        rows = read(); eid = f"{now:%Y%m%d-%H%M%S}-{a.bot}"
+        while any(r["entry_id"] == eid for r in rows): eid += "x"
+        r = {"entry_id": eid, "timestamp_ct": now.isoformat(timespec="seconds"), "bot": a.bot, "action": a.action, "project": a.project, "summary": a.summary,
+             "artifact_title": a.artifact_title, "artifact_link": a.artifact_link, "other_location": a.other_location, "status": a.status,
+             "needs_owner": a.needs_owner, "related_entry": a.related_entry, "notes": a.notes, "synced": False}
+        write(rows + [r]); return r
+    r = locked(go); print(json.dumps({"entry_id": r["entry_id"], "values": [[r.get(c, "") for c in COLS]]}))
+
+def cmd_pending(a):
+    rows = [r for r in read() if not r.get("synced")]
+    print(json.dumps({"sheet_id": SHEET_ID, "range": SHEET_RANGE, "entry_ids": [r["entry_id"] for r in rows], "values": [[r.get(c, "") for c in COLS] for r in rows]}))
+
+def cmd_mark(a):
+    def go():
+        rows = read(); n = 0
+        for r in rows:
+            if r["entry_id"] in a.ids and not r.get("synced"): r["synced"] = True; n += 1
+        write(rows); return n
+    print(f"marked {locked(go)} synced")
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("add"); s.set_defaults(f=cmd_add)
+    for k, req in (("bot", True), ("action", True), ("summary", True)): s.add_argument("--" + k, required=req)
+    for k in ("project", "artifact-title", "artifact-link", "other-location", "needs-owner", "related-entry", "notes"): s.add_argument("--" + k, default="")
+    s.add_argument("--status", default="done")
+    sub.add_parser("pending").set_defaults(f=cmd_pending)
+    m = sub.add_parser("mark-synced"); m.add_argument("ids", nargs="+"); m.set_defaults(f=cmd_mark)
+    a = p.parse_args(); a.f(a)
 ```
